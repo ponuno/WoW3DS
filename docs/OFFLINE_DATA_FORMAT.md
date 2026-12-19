@@ -1,7 +1,8 @@
 # Offline world data format (`.w3do`)
 
-Version 1 — little-endian. Written by `tools/offline_data/export_offline_data.py`, read by
-`net/offline/offline_data.cpp`. The runtime refuses any other version, any out-of-range count and any
+Version 2 - little-endian. Written by `tools/offline_data/export_offline_data.py`, read by
+`net/offline/offline_data.cpp`. The runtime reads versions 1 and 2 (v1 packs get P6 defaults);
+it refuses any other version, any out-of-range count and any
 section that points outside the file.
 
 This pack holds **immutable, server-authoritative** data only. Progressive state (levels, health,
@@ -15,7 +16,7 @@ the save's world seed.
 ```
 offset  size  field
 0       4     magic  "W3DO"
-4       2     u16    version (1)
+4       2     u16    version (2; 1 still readable)
 6       2     u16    flags (0; reserved)
 8       4     u32    sectionCount (1..64)
 12      16*n  table  per section:
@@ -26,13 +27,61 @@ offset  size  field
 ...           ...   section bodies, in any order
 ```
 
-* Sections may appear in any order; unknown tags are skipped (forward compatibility).
-* A pack must contain `INFO`, `CREA`, `SPWN` and `BOTS`; `LOOT`, `ITEM`, `SPEL`, `QUES`, `HOST`
-  are optional.
+* Sections may appear in any order; unknown tags are skipped (forward compatibility). Duplicate
+  section tags are rejected.
+* A pack must contain `INFO`, `CREA`, `SPWN` and `BOTS`; `META`, `LOOT`, `ITEM`, `SPEL`, `QUES`,
+  `HOST` are optional for legacy data. A v2 pack produced by the current exporter always contains
+  `META`.
 * `codec = 1` is a normal zlib stream (2-byte header, deflate data, Adler-32), decoded with the
   client's existing `zlibInflate`. Uncompressed size is capped at 64 MiB.
 * Strings are `u16 length` + that many UTF-8 bytes, no NUL terminator. Maximum 500 bytes.
 * A missing optional section means "none of these objects", not an error.
+* W3DO v1 is unlabelled Vanilla. A v2 pack without `META` is treated as legacy P6 data and is also
+  accepted only as Vanilla; Turtle requires a `META.profileId = "turtle"` pack.
+
+### W3DO v3 - streamed regions
+
+Version 3 keeps the same header and section table but adds:
+
+* `RIDX` - a small region index (`regionTiles`, start `mapId`, count, and per region:
+  `id`, `mapId`, `zoneId`, tile bounds, world bounds, spawn count, `SPWN` offset/size, codec);
+* `SPWN` - a container of independent per-region blocks. Each block is either raw or zlib:
+  `u32 count`, then 32 bytes per spawn: `guid, entry, x, y, z, o, respawnMs, elite, pad`.
+* `ATRP` - area-trigger teleports: `id -> targetMap, x, y, z, o, requiredLevel, requiredItem,
+  requiredItem2, requiredQuestDone`. `CMSG_AREATRIGGER` is answered with
+  `SMSG_TRANSFER_PENDING` + `SMSG_NEW_WORLD`; the server checks the level, required items and the
+  completed quest, and the client swaps `mapN.w3dp` itself.
+* Global catalogs (`CREA`, `ITEM`, `LOOT`, `SPEL`, `QUES`, `BOTS`, `HOST`) remain in the file and
+  are parsed once. `--all-maps` puts every map's spawn regions in the same pack, so crossing a
+  continent does not reload the catalogs.
+
+The loader reads only the header, section table, global sections and `RIDX` at startup. It seeks to
+`SPWN + region offset` when a region is needed and keeps a bounded LRU cache. `SPWN` itself is never
+inflated as a whole, so spawn blocks can be split and compressed individually.
+
+`WorldData.spawns` is empty for v3; `WorldData.regions` and `WorldData.pack` are used instead.
+`WorldData.streamed` is true. v1/v2 packs keep the old whole-file `SPWN` list and are still read.
+
+The region `zoneId` is a server-side fallback derived from the zones of quests given by creatures in
+that region; the client's exact zone still comes from `areas_<map>.bin`.
+
+### `META` - profile and source identity (v2)
+
+```
+u16 metadataVersion = 1
+str profileId          "vanilla" or "turtle"
+str sourceCore         e.g. "vMaNGOS", "CMaNGOS", "Turtle", "built-in-sample", "synthetic-turtle"
+str sourceRevision     optional database/core revision
+u32 sourceFingerprint  FNV-1a over profile|sourceCore|sourceRevision
+u32 featureFlags       0 for this release
+```
+
+The selected offline profile must match `profileId`. A Turtle launch with a missing or unlabelled
+pack fails before character selection and never falls back to the Vanilla sample. The exporter adds
+`META` for both `--profile vanilla` and `--profile turtle`; a Turtle `--sample` is allowed only with
+`--synthetic` and is explicitly labelled as synthetic.
+
+### `INFO` - where the test area starts
 
 ### Safety limits enforced by the loader
 
@@ -48,6 +97,11 @@ offset  size  field
 | `SPEL` | 2 048 definitions |
 | `QUES` | 2 048 quests |
 | `BOTS` | exactly 4 |
+
+For v3 packs the whole-world caps are not used for spawns: `SPWN` is a region container and each
+region block has its own count. The global catalog bounds are 65,536 creatures/quests/loot tables,
+131,072 items and 4,096 loot entries per table; the 16,384 row above is the legacy v2 whole-list
+guard. These bounds are still checked by the loader.
 
 ---
 
@@ -118,7 +172,11 @@ per table:
     u32 item                  must exist in ITEM
     u16 chance                0..10000 (10000 = always)
     u16 minCount, maxCount
+    u8  category              v2: 0 equipment, 1 quest, 2 material, 3 consumable, 4 guaranteed
 ```
+
+Version 1 packs stop after `maxCount`; the loader then uses category 0. The rate multiplier only
+touches category 0 with `0 < chance < 10000` (see `OFFLINE_LOOT_RULES.md`).
 
 ### `ITEM` — item templates (loot, equipment, quest rewards)
 
@@ -138,7 +196,19 @@ per item:
   u32 delayMs                 weapon speed (0 for non-weapons)
   f32 dmgMin, dmgMax
   u32 class, subclass         2 = weapon; subclass 7 = one-handed sword, etc.
+  # v2 only:
+  u32 requiredClassMask        bit 0 = warrior … bit 10 = druid; 0 = any
+  u32 requiredSkill, requiredSkillRank
+  u32 unique                   max simultaneously equipped copies (0 = unlimited)
+  u32 bindType                 0 none, 1 on pickup, 2 on equip
+  u32 block                    shield block value
+  i32 stats[5]                 strength, agility, stamina, intellect, spirit
+  i32 spellPower
+  i32 critPct
 ```
+
+Version 1 item records end after `class, subclass`; the loader fills the v2 fields with defaults
+(no restrictions, zero stats). The exporter writes v2.
 
 ### `SPEL` — the supported spell subset
 
@@ -241,34 +311,39 @@ python tools/offline_data/export_offline_data.py --verify offline.w3do
 15 spells, 1 quest, 4 companions. It is the dataset used by the automated tests and as the fallback
 when no exported pack is on the SD card.
 
-### From a Vanilla database dump
+### From a real Vanilla or Turtle world dump
 
-The importer accepts a directory of `.sql` files with `INSERT INTO` statements (vMaNGOS / CMaNGOS
-style; columns are matched by name, so minor schema differences are tolerated):
+Two sources are pinned in `tools/offline_data/sources.lock`:
+
+| Profile | Repository | Pinned commit | Input layout |
+|---|---|---|---|
+| `vanilla` | `classicdb/database` (branch `classic`) | `5df7f7c28debfc8b5660e796505ef36c16b4a0bc` | `Full_DB/*.sql` + `updates/*.sql` |
+| `turtle` | `tortoise-wow/tortoise-wow` (branch `main`) | `48cb227f2cb698920dc2f60eeadd6546243eb75e` | `sql/base/tw_world_*.sql` + `sql/database_updates/world/*.sql` |
 
 ```bash
+python tools/offline_data/fetch_sources.py
+python tools/offline_data/import_sql_profiles.py --client <mariadb> --host 127.0.0.1 --port 3307
 python tools/offline_data/export_offline_data.py \
-  --sql /path/to/vmangos-sql --map 0 --tiles 30 46 34 50 \
-  --out offline.w3do --compress
+  --sql vanilla_source/export --profile vanilla --map 0 --tiles 32 48 33 49 \
+  --out build/offline/vanilla_elwynn3.w3do
 ```
 
-Tables used:
+The importer accepts MariaDB/MySQL dumps with either explicit column lists or positional
+`INSERT ... VALUES`; columns are matched by name through the profile adapter. The six tables used
+are `creature_template`, `creature`, `creature_loot_template`, `item_template`,
+`creature_questrelation` and `quest_template`. Missing columns are listed in the report with the
+exporter default they trigger; no value is invented.
 
-| Table | Used for |
-|---|---|
-| `creature_template` | name, subname, level, health, mana, damage, attack time, armour, faction, NPC flags, display id, loot id |
-| `creature` | spawn position/orientation, map, respawn time |
-| `creature_loot_template` | item, chance, min/max count |
-| `item_template` | name, display, quality, inventory type, damage, delay, armour, stack, prices |
-| `creature_questrelation` | the quest giver of a quest |
-| `quest_template` | title, details, kill/collect objective, rewards |
+The full merged worlds are much larger than the console loader caps (4 096 creatures, 8 192 items,
+4 096 loot tables, 16 384 spawns, 2 048 quests). With `--tiles`, the exporter scopes templates, loot,
+items and quests to the selected spawns, so a zone pack stays loadable. Without `--tiles` it reports
+which caps are exceeded.
 
-The supported spell subset is not read from `spell_template` (its coefficient columns vary between
-cores and are incomplete for the effects this runtime implements). The exporter always emits the
-documented 15-spell subset and validates that every creature ability and companion spell exists.
+`--tiles X0 Y0 X1 Y1` clips spawns to a tile rectangle (64×64 per continent; the test region is
+`32 48 33 49`, Elwynn Forest/Northshire).
 
-`--tiles X0 Y0 X1 Y1` clips spawns to a tile rectangle (64×64 per continent; the default test region is
-`30 46 34 50`, Elwynn Forest/Northshire). Without `--tiles`, every spawn of the map is written.
+Import counts, integrity checks and the exact source/column mapping are written to
+`vanilla_import_report.txt` and `turtle_import_report.txt` at the repository root.
 
 ### Validation report
 

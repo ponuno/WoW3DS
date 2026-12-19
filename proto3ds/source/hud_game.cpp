@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -66,6 +67,8 @@ Power powerOf(const WorldObject& o) {
     if (p.type == 1) { p.cur /= 10; p.max /= 10; }
     return p;
 }
+
+static std::map<uint64_t, uint32_t> auraTop_;   // WoWVita: per buff, the longest time seen (for the sand glass fill)
 
 // Buffs / debuffs (stage 5.16) as small tiles: initials of the spell name, gold border for buffs, red for debuffs,
 // stacks in the corner, seconds left (ours only) under the tile.
@@ -303,42 +306,100 @@ void unitFrame(HudList& l, const HudInput& in, const WorldObject& u, bool player
     }
 }
 
-// ---------------------------------------------------------------- the pet's frame (UI stage 13)
-// A small frame under the player's: name, level, health, power, the pet's mood (hunter pets: a green / yellow / red dot) and
-// a mark for what it was told (attack / stay / passive). The original draws a portrait; the pet has no rendered one here.
-void petFrame(HudList& l, const HudInput& in, const WorldObject& u, int x, int y) {
+// ---------------------------------------------------------------- party and pet frames (UI stage 13, WoWVita)
+// The original's PartyMemberFrame / PetFrame, a bit smaller for the 3DS top screen: a round portrait, name, level,
+// health and power, stacked under the player's frame, the pet FIRST, then the party (up to four). Portraits: the race's
+// icon for players, the name's initial otherwise. 3DS adaptation: display-only (the top screen has no touch input).
+namespace {
+constexpr int kPfW = 104, kPfH = 27, kPfStep = 28;
+
+struct PfData {
+    uint64_t guid = 0;
+    std::string name;
+    uint32_t level = 0, hp = 0, hpMax = 0, power = 0, powerMax = 0;
+    uint8_t powerType = 0;
+    bool known = false, online = true, dead = false, ghost = false, leader = false, pet = false;
+    const WorldObject* obj = nullptr;
+};
+
+void partyFrame(HudList& l, const HudInput& in, const PfData& d, int x, int y) {
     const w3n::GameSession& g = *in.game;
-    const int w = 118, h = 24;
-    const bool dead = u.dead();
-    l.rect(x, y, w, h, hudRgba(0, 0, 0, 140));
-    if (g.target() == u.guid) l.outline(x - 1, y - 1, w + 2, h + 2, kGold);
-    else l.outline(x - 1, y - 1, w + 2, h + 2, kBorder);
-    std::string nm = g.petName();
+    const bool tgt = g.target() == d.guid;
+    l.rect(x, y, kPfW, kPfH, hudRgba(0, 0, 0, 140));
+    l.outline(x - 1, y - 1, kPfW + 2, kPfH + 2, tgt ? kGold : kBorder);
+    const bool grey = d.dead || d.ghost || !d.online;
+    const float pcx = (float)x + 13.5f, pcy = (float)y + kPfH * 0.5f, pr = 11.0f;
+    disc(l, pcx, pcy, pr + 1.5f, tgt ? kGold : hudRgba(150, 120, 50));
+    disc(l, pcx, pcy, pr, hudRgba(10, 10, 14));
+    const uint32_t tint = grey ? hudRgba(110, 110, 110) : hudRgba(255, 255, 255);
+    ui::Image icon;
+    if (d.obj && d.obj->type == ObjType::Player) {
+        const uint32_t b0 = d.obj->field(w3n::UF::UNIT_BYTES_0);
+        icon = ui::assets().namedIcon(("race_" + std::to_string((b0 & 0xFF) * 2 + (((b0 >> 16) & 0xFF) & 1))).c_str());
+    }
+    if (icon.ok()) disc(l, pcx, pcy, pr * 0.86f, tint, &icon);
+    else {
+        size_t i = 0;
+        std::string ini;
+        if (!d.name.empty()) { ui::nextCodepoint(d.name, i); ini = d.name.substr(0, i); }
+        if (ini.empty()) ini = "?";
+        const int lh = HudList::lineHeight(ui::Font::Normal);
+        l.textCentered((int)pcx, (int)(pcy - lh * 0.5f), ini, grey ? kGrey : kGold, true, ui::Font::Normal);
+    }
+    if (d.pet) {   // the hunter pet's mood: a dot on the portrait (1 unhappy, 2 content, 3 happy)
+        const int mood = g.petHappiness();
+        if (mood) {
+            const uint32_t c = mood == 3 ? hudRgba(60, 230, 60) : mood == 2 ? hudRgba(255, 220, 40) : hudRgba(240, 50, 40);
+            disc(l, pcx + 8, pcy + 8, 3.5f, hudRgba(0, 0, 0));
+            disc(l, pcx + 8, pcy + 8, 2.5f, c);
+        }
+    }
+    const int tx = x + 28, tw = kPfW - 31;
+    const std::string lv = d.level ? std::to_string(d.level) : "";
+    std::string nm = (d.leader ? "*" : "") + d.name;
     if (nm.empty()) nm = "...";
-    const std::string lv = u.level() ? "L" + std::to_string(u.level()) : "";
-    l.text(x + 3, y + 1, HudList::fit(nm, w - 6 - HudList::width(lv) - 12), dead ? kGrey : kGold);
-    if (!lv.empty()) l.textRight(x + w - 14, y + 1, lv, kGrey);
-    const uint32_t hp = u.health(), hpMax = u.maxHealth();
-    l.bar(x + 3, y + 12, w - 6, 6, hpMax ? (float)hp / (float)hpMax : 0, dead ? hudRgba(128, 128, 128) : hudRgba(0, 220, 0));
-    Power pw = powerOf(u);
-    if (pw.max) l.bar(x + 3, y + 19, w - 6, 3, (float)pw.cur / (float)pw.max, powerColor(pw.type));
-    // mood: 1 unhappy, 2 content, 3 happy (hunter pets only)
-    const int mood = g.petHappiness();
-    if (mood) {
-        const uint32_t c = mood == 3 ? hudRgba(60, 230, 60) : mood == 2 ? hudRgba(255, 220, 40) : hudRgba(240, 50, 40);
-        disc(l, (float)(x + w - 7), (float)(y + 6), 4.0f, hudRgba(0, 0, 0));
-        disc(l, (float)(x + w - 7), (float)(y + 6), 3.0f, c);
+    l.text(tx, y + 1, HudList::fit(nm, tw - HudList::width(lv) - 3), grey ? kGrey : d.leader ? kGold : kWhite);
+    if (!lv.empty()) l.textRight(x + kPfW - 3, y + 1, lv, kGrey);
+    const int by = y + 12;
+    l.rect(tx, by, tw, 7, hudRgba(0, 0, 0, 160));
+    if (d.known && !grey && d.hpMax) l.bar(tx, by, tw, 7, std::min(1.0f, (float)d.hp / (float)d.hpMax), hudRgba(0, 220, 0));
+    const char* state = !d.online ? ui::tr("Offline", "Не в сети") : d.ghost ? ui::tr("Ghost", "Призрак") : d.dead ? ui::tr("Dead", "Мёртв") : nullptr;
+    if (d.pet && g.pet.active && !state) {   // what it was told, over its health bar
+        if (!g.pet.enabled) state = ui::tr("away", "нет");
+        else if (g.pet.react == w3n::kPetPassive) state = ui::tr("passive", "пассив.");
+        else if (g.pet.command == w3n::kPetStay) state = ui::tr("stay", "стоять");
+        else if (g.pet.command == w3n::kPetAttack) state = ui::tr("attack", "атака");
     }
-    // what it was told: an arrow-less text mark under the frame
-    if (g.pet.active) {
-        const char* mark = nullptr;
-        if (!g.pet.enabled) mark = ui::tr("away", "нет");
-        else if (g.pet.react == w3n::kPetPassive) mark = ui::tr("passive", "пассив.");
-        else if (g.pet.command == w3n::kPetStay) mark = ui::tr("stay", "стоять");
-        else if (g.pet.command == w3n::kPetAttack) mark = ui::tr("attack", "атака");
-        if (mark) l.textRight(x + w, y + h + 1, mark, kGrey);
-    }
+    if (state) l.textCentered(tx + tw / 2, by - 1, state, kWhite, false);
+    if (d.known && !grey && d.powerMax) l.bar(tx, y + 20, tw, 4, std::min(1.0f, (float)d.power / (float)d.powerMax), powerColor(d.powerType));
 }
+
+void partyStack(HudList& l, const HudInput& in, int x, int y) {
+    const w3n::GameSession& g = *in.game;
+    std::vector<PfData> rows;
+    if (const WorldObject* pu = g.petObject())   // the pet first
+        if (pu->isUnitLike() && !pu->self) {
+            PfData d;
+            d.guid = pu->guid; d.name = g.petName(); d.level = pu->level(); d.hp = pu->health(); d.hpMax = pu->maxHealth();
+            const Power pw = powerOf(*pu);
+            d.power = pw.cur; d.powerMax = pw.max; d.powerType = (uint8_t)pw.type; d.known = true; d.dead = pu->dead(); d.pet = true; d.obj = pu;
+            rows.push_back(d);
+        }
+    int shown = 0;
+    for (const w3n::PartyMember& pm : g.party.members) {
+        if (shown++ >= 4) break;   // (a raid: the groups page has the rest)
+        const w3n::PartyMember v = g.memberView(pm);
+        PfData d;
+        d.guid = pm.guid; d.name = pm.name; d.level = v.level; d.hp = v.hp; d.hpMax = v.maxHp; d.power = v.power; d.powerMax = v.maxPower;
+        d.powerType = v.powerType; d.known = v.statsKnown; d.online = pm.online(); d.ghost = (pm.status & 0x8) != 0;
+        d.dead = (pm.status & 0x4) || (v.statsKnown && v.maxHp && !v.hp);
+        d.leader = g.party.leader == pm.guid;
+        d.obj = g.objects.find(pm.guid);
+        rows.push_back(d);
+    }
+    for (const PfData& d : rows) { partyFrame(l, in, d, x, y); y += kPfStep; }
+}
+}  // namespace
 
 // ---------------------------------------------------------------- cooldowns (UI stage 12)
 // The original's clock: the time still to wait is a dark sector that shrinks clockwise from 12 o'clock; drawn as runs of
@@ -515,6 +576,145 @@ static void drawCharSheet(HudList& l, const HudInput& in) {
     }
     snprintf(b, sizeof b, "%s %u%%", tr("Durability", "Прочность"), (unsigned)c.durabilityPct);
     l.textRight(kHudW - 12, kHudH - lh - 4, b, c.durabilityPct < 25 ? kRed : kGrey);
+}
+
+// ---- WoWVita: the minimap, top right like the original's: the zone map around us (north up), quest givers, party
+// members, our target, our corpse while dead, us as the arrow in the middle; the zone's name under it.
+// 3DS adaptation: drawn with the integer HudList of the 400x240 top screen (no sub-pixel quads / touch hit test).
+constexpr float kMiniR = 34.0f;        // radius on the HUD canvas
+constexpr float kMiniYards = 110.0f;   // yards from the middle to the edge
+static float miniCx() { return (float)kHudW - 4.0f - kMiniR; }
+static float miniCy() { return 4.0f + kMiniR; }
+
+static void drawMinimap(HudList& l, const HudInput& in, float px, float py) {
+    const w3n::GameSession& g = *in.game;
+    const float cx = miniCx(), cy = miniCy(), R = kMiniR;
+    l.fade = 255;
+    disc(l, cx, cy, R + 2.0f, hudRgba(150, 120, 50));   // the ring
+    disc(l, cx, cy, R + 0.75f, hudRgba(10, 10, 10));
+    disc(l, cx, cy, R, hudRgba(24, 30, 34));
+    ui::MapView mv = ui::assets().zoneAt(in.mapId, px, py, in.zone);
+    if (mv.ok() && mv.m->mapId == in.mapId && mv.m->left != mv.m->right && mv.m->top != mv.m->bottom) {
+        const float spanU = mv.m->left - mv.m->right, spanV = mv.m->top - mv.m->bottom;
+        const float u = (mv.m->left - py) / spanU, v = (mv.m->top - px) / spanV;
+        const float du = kMiniYards / spanU, dv = kMiniYards / spanV;   // u / v from the middle to the edge
+        for (int y = (int)floorf(cy - R); y <= (int)ceilf(cy + R); ++y) {
+            const float yc = (float)y + 0.5f - cy;
+            if (fabsf(yc) >= R) continue;
+            const float hw = sqrtf(R * R - yc * yc);
+            int x0 = (int)ceilf(cx - hw), x1 = (int)floorf(cx + hw);
+            if (x1 <= x0) continue;
+            const float fv0 = v + ((float)y - cy) / R * dv, fv1 = v + ((float)y + 1 - cy) / R * dv;
+            if (fv1 <= 0.0f || fv0 >= 1.0f) continue;
+            float fu0 = u + ((float)x0 - cx) / R * du, fu1 = u + ((float)x1 - cx) / R * du;
+            if (fu1 <= 0.0f || fu0 >= 1.0f) continue;
+            if (fu0 < 0.0f) { x0 += (int)((0.0f - fu0) / du * R); fu0 = 0.0f; }
+            if (fu1 > 1.0f) { x1 -= (int)((fu1 - 1.0f) / du * R); fu1 = 1.0f; }
+            if (x1 <= x0) continue;
+            l.imagePart(x0, y, x1 - x0, 1, mv.image, std::clamp(fu0, 0.0f, 1.0f), std::clamp(fv0, 0.0f, 1.0f),
+                        std::clamp(fu1, 0.0f, 1.0f), std::clamp(fv1, 0.0f, 1.0f));
+        }
+    } else {   // no map of this place: a faint cross, north up
+        l.rect((int)(cx - R + 4), (int)cy, (int)(2 * R - 8), 1, hudRgba(60, 70, 76));
+        l.rect((int)cx, (int)(cy - R + 4), 1, (int)(2 * R - 8), hudRgba(60, 70, 76));
+    }
+    l.textCentered((int)cx, (int)(cy - R + 1), "N", hudRgba(255, 230, 150), true);
+    // world -> the minimap (north = +x up, west = +y left)
+    auto toMini = [&](float wx, float wy, float* sx, float* sy) {
+        *sx = cx + (py - wy) / kMiniYards * R;
+        *sy = cy + (px - wx) / kMiniYards * R;
+        const float dx = *sx - cx, dy = *sy - cy;
+        return dx * dx + dy * dy <= (R - 3) * (R - 3);
+    };
+    for (auto& [guid, o] : g.objects.all()) {
+        if (!o.hasPos || o.self || !o.isUnitLike()) continue;
+        float p[3];
+        o.positionAt(in.nowMs, p);
+        float sx, sy;
+        if (!toMini(p[0], p[1], &sx, &sy)) continue;
+        const uint32_t st = g.questGiverStatus(guid);
+        const char* mark = st && !o.dead() ? w3n::questMarkGlyph(st) : "";
+        if (mark[0] && !w3n::questMarkGrey(st)) {
+            ui::Image qi = ui::assets().sprite(mark[0] == '!' ? "quest_new" : "quest_done");
+            if (qi.ok()) l.image((int)sx - 4, (int)sy - 4, 8, 8, qi);
+            else l.textCentered((int)sx, (int)sy - 5, mark, kGold, true);
+        } else if (guid == g.target()) {
+            l.rect((int)sx - 1, (int)sy - 1, 3, 3, selectionColor(g, o));
+        }
+        if (guid == g.target()) l.outline((int)sx - 3, (int)sy - 3, 7, 7, kGold);
+    }
+    for (const w3n::PartyMember& pm : g.party.members) {
+        float wx = 0, wy = 0;
+        const WorldObject* o = g.objects.find(pm.guid);
+        if (o && o->hasPos) { float p[3]; o->positionAt(in.nowMs, p); wx = p[0]; wy = p[1]; }
+        else if (pm.statsKnown && (pm.x || pm.y)) { wx = pm.x; wy = pm.y; }
+        else continue;
+        float sx, sy;
+        if (toMini(wx, wy, &sx, &sy)) {
+            l.rect((int)sx - 2, (int)sy - 2, 5, 5, hudRgba(0, 0, 0));
+            l.rect((int)sx - 1, (int)sy - 1, 4, 4, hudRgba(80, 140, 255));
+        }
+    }
+    if ((g.life() == w3n::Life::Ghost || g.life() == w3n::Life::Dead) && g.corpse.known && g.corpse.map == in.mapId) {
+        float sx, sy;
+        if (toMini(g.corpse.x, g.corpse.y, &sx, &sy)) l.textCentered((int)sx, (int)sy - 5, "x", kWhite, true);
+    }
+    {   // us: the map's arrow turned to our facing, else a yellow dot with a nose
+        int k = (int)lroundf(in.selfYaw / 0.39269908f);
+        k = ((k % 16) + 16) % 16;
+        ui::Image ar = ui::assets().sprite(("arrow" + std::to_string(k)).c_str());
+        if (ar.ok()) l.image((int)cx - 6, (int)cy - 6, 12, 12, ar);
+        else {
+            l.rect((int)cx - 2, (int)cy - 2, 4, 4, hudRgba(255, 230, 40));
+            const float nx = cx - sinf(in.selfYaw) * 5, ny = cy - cosf(in.selfYaw) * 5;
+            l.rect((int)nx - 1, (int)ny - 1, 2, 2, hudRgba(255, 230, 40));
+        }
+    }
+    if (!in.zoneName.empty()) {
+        const std::string z = HudList::fit(in.zoneName, 72);   // stays inside the 400 px top screen, right-aligned with the disc
+        l.textCentered((int)cx, (int)(cy + R + 3), z, hudRgba(255, 209, 0), true);
+    }
+}
+
+// WoW's DurabilityFrame (FrameXML 1.12.1 DurabilityFrame.xml / .lua), adapted to the 3DS top screen's integer HUD:
+// the figure under the minimap, the parts cut from Interface\Durability\UI-Durability-Icons (skin sprites dur_*).
+// An item under 25% tints its part yellow, a broken one (0) red; the body parts then show, the others dim (alpha .5);
+// the weapon, shield (a weapon in the off hand: the weapon art) and bow show only while they alert.
+static void drawDurability(HudList& l, const HudInput& in) {
+    int alert[11];
+    bool any = false;
+    for (int i = 0; i < 11; ++i) {
+        const int v = in.durParts[i];
+        alert[i] = v == 255 ? 0 : v == 0 ? 2 : v < 25 ? 1 : 0;
+        any = any || alert[i] != 0;
+    }
+    if (!any) return;
+    struct Part { const char* spr; float x, y, w, h; };
+    static const Part kParts[11] = {
+        {"dur_head", -9, 0, 18, 22},        {"dur_shoulders", -24, 6, 48, 22}, {"dur_chest", -10, 13, 20, 22},
+        {"dur_wrists", -22, 21, 44, 22},    {"dur_hands", -21, 28, 42, 18},    {"dur_waist", -8, 29, 16, 5},
+        {"dur_legs", -14.5f, 32, 29, 20},   {"dur_feet", -20.5f, 44, 41, 32},  {"dur_weapon", -42, 15.5f, 20, 45},
+        {"dur_shield", 22, 6.5f, 25, 31},   {"dur_ranged", 20.5f, 32.5f, 28, 38}};
+    const float k = 0.5f;   // the figure is 90 x 76 in the original; half of that here
+    const float right = (float)(kHudW - 4);
+    const float cx = right - 48.5f * k;
+    const float top = in.minimap ? 90.0f : 8.0f;
+    for (int idx = 0; idx < 11; ++idx) {
+        if (idx >= 8 && !alert[idx]) continue;
+        Part pt = kParts[idx];
+        if (idx == 9 && in.durOffWeapon) pt = {"dur_weapon", 22, 10.0f, 20, 45};
+        const uint32_t col = alert[idx] == 2 ? hudRgba(237, 18, 18) : alert[idx] == 1 ? hudRgba(255, 209, 46) : hudRgba(255, 255, 255, 128);
+        const int x0 = (int)lroundf(cx + pt.x * k), y0 = (int)lroundf(top + pt.y * k);
+        const int w0 = std::max(1, (int)lroundf(pt.w * k)), h0 = std::max(1, (int)lroundf(pt.h * k));
+        ui::Image im = ui::assets().sprite(pt.spr);
+        if (im.ok()) l.image(x0, y0, w0, h0, im, col);
+        else l.rect(x0, y0, w0, h0, col);   // no skin sprites (converter run without the file): a block
+    }
+    if (in.durabilityPct < 100 && !(in.questTracker && in.followed && !in.followed->empty())) {
+        char d[32];
+        snprintf(d, sizeof d, "%s %u%%", ui::tr("Durability", "Прочность"), (unsigned)in.durabilityPct);
+        l.textRight(kHudW - 4, (int)(top + 76.0f * k + 2.0f), d, in.durabilityPct < 25 ? hudRgba(255, 60, 60) : kGold, true);
+    }
 }
 
 void hudBuildGame(HudList& l, const HudInput& in) {
@@ -752,20 +952,24 @@ void hudBuildGame(HudList& l, const HudInput& in) {
         std::stable_sort(av.begin(), av.end(), [](const w3n::AuraView& a, const w3n::AuraView& b) { return a.debuff > b.debuff; });
         for (size_t i = 0; i < av.size() && i < 8; ++i) {
             const w3n::AuraView& a = av[i];
-            int x = kHudW - 56 + (int)(i % 2) * 27, y = 4 + (int)(i / 2) * 31;
+            // WoWVita: compact tiles left of the minimap (16 px on the 3DS 400x240 canvas; the original 24 px ones were
+            // tuned for Vita's larger screen). The icon is see-through, and it fills up again as the time runs out: a
+            // sand glass - the solid part drains from the top down
+            int x = kHudW - (in.minimap ? 132 : 56) + (int)(i % 2) * 19, y = 4 + (int)(i / 2) * 28;
             ui::Image ic = ui::assets().spellIcon(a.spell);
-            if (ic.ok()) l.image(x, y, 24, 24, ic);
-            else {
-                l.rect(x, y, 24, 24, hudRgba(20, 20, 30, 220));
-                l.textCentered(x + 12, y + 7, auraInitials(g.spellNames.name(a.spell)), kWhite, false);
+            const uint64_t key = ((uint64_t)a.slot << 32) | a.spell;
+            uint32_t& top = auraTop_[key];   // the longest time seen for this aura (its full length, near enough)
+            if (a.leftMs > top) top = a.leftMs;
+            const float frac = a.leftMs && top ? std::min(1.0f, (float)a.leftMs / (float)top) : 1.0f;
+            if (ic.ok()) {
+                l.image(x, y, 16, 16, ic, 0x55FFFFFFu);   // see-through
+                if (frac > 0.0f) l.imagePart(x, y + 16 - (int)(16 * frac + 0.5f), 16, (int)(16 * frac + 0.5f), ic, 0, 1.0f - frac, 1, 1);   // solid, draining
+            } else {
+                l.rect(x, y, 16, 16, hudRgba(20, 20, 30, 120));
+                l.textCentered(x + 8, y + 3, auraInitials(g.spellNames.name(a.spell)), kWhite, false);
             }
-            l.outline(x - 1, y - 1, 26, 26, a.debuff ? hudRgba(230, 40, 40) : hudRgba(200, 170, 60));
-            if (a.stacks > 1) l.textRight(x + 24, y + 13, std::to_string(a.stacks), hudRgba(255, 230, 40));
-            if (a.leftMs) {
-                unsigned sec = (unsigned)((a.leftMs + 999) / 1000);
-                std::string t = sec >= 3600 ? std::to_string(sec / 3600) + "h" : sec >= 60 ? std::to_string(sec / 60) + "m" : std::to_string(sec);
-                l.textCentered(x + 12, y + 24, t, sec <= 10 ? hudRgba(255, 90, 90) : kWhite);
-            }
+            l.outline(x - 1, y - 1, 18, 18, a.debuff ? hudRgba(230, 40, 40) : hudRgba(200, 170, 60));
+            if (a.stacks > 1) l.textRight(x + 16, y + 5, std::to_string(a.stacks), hudRgba(255, 230, 40));
         }
     }
     // UI stage 12: cooldowns of actions that are not on the crossbars shown now, under the player frame: icon, clock, time
@@ -778,9 +982,8 @@ void hudBuildGame(HudList& l, const HudInput& in) {
         l.outline(x - 1, y - 1, sz + 2, sz + 2, kBorder);
         l.textCentered(x + sz / 2, y + sz, cdText(hc.ms), hc.ms <= 5000 ? hudRgba(255, 80, 60) : kWhite);
     }
-    // UI stage 13: the pet (hunter, warlock) under the player frame
-    if (const WorldObject* pu = g.petObject())
-        if (pu->isUnitLike() && !pu->self) petFrame(l, in, *pu, 6, kFrameY + (int)(100 * kFrameScale) + 22);
+    // UI stage 13: the pet (hunter, warlock) and the party under the player frame (WoWVita)
+    partyStack(l, in, 6, kFrameY + (int)(100 * kFrameScale) + 22);
     if (tgt) {
         unitFrame(l, in, *tgt, false, kTargetFrameX, kFrameY);
         const int tx = kTargetFrameX + 2, tw = (int)(150 * kFrameScale);
@@ -816,6 +1019,9 @@ void hudBuildGame(HudList& l, const HudInput& in) {
         }
         // (the target of the target is on the touch screen, Combat tab)
     }
+
+    if (in.minimap) drawMinimap(l, in, mv.x, mv.y);   // WoWVita
+    drawDurability(l, in);                            // WoWVita
 
     // ---- quest tracker (stage 5.14, 6.63): the followed quests under the minimap like the original's quest watch (up to five,
     // each with the colour its area has on the map)

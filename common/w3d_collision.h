@@ -20,6 +20,8 @@
 // Heights of the floor triangles under (x, y) in render space. Reports the highest
 // one at or below zMax (*below, returns bit 1) and the lowest one above zMax
 // (*above, returns bit 2). 0 = no floor triangle covers the point.
+// set by the caller around a move at a spot whose doodads' collision boxes are known to be wrong (streamer.cpp)
+static int g_w3dWallSkipM2 = 0;
 static inline int w3d_coll_query(const uint8_t* blob, float x, float y, float zMax, float* below, float* above) {
     const W3dCollHeader* h = (const W3dCollHeader*)blob;
     float lx = x - h->origin[0], ly = y - h->origin[1];
@@ -247,6 +249,7 @@ static inline int w3d_wall_gather(const uint8_t* blob, float x0, float y0, float
             for (uint32_t k = cells[cy * n + cx]; k < cells[cy * n + cx + 1]; ++k) {
                 const W3dCollTri* t = &tris[index[k]];
                 if (!(t->flags & W3D_COLL_WALL)) continue;
+                if (g_w3dWallSkipM2 && (t->flags & W3D_COLL_M2)) continue;   // (a spot where a doodad's box is bigger than the model)
                 int zmin = t->z[0], zmax = t->z[0], xmin = t->x[0], xmax = t->x[0], ymin = t->y[0], ymax = t->y[0];
                 for (int i = 1; i < 3; ++i) {
                     if (t->z[i] < zmin) zmin = t->z[i];

@@ -13,6 +13,9 @@ enum : uint16_t {
     CMSG_SEND_MAIL = 0x238, SMSG_SEND_MAIL_RESULT = 0x239, CMSG_GET_MAIL_LIST = 0x23A, SMSG_MAIL_LIST_RESULT = 0x23B,
     CMSG_ITEM_TEXT_QUERY = 0x243, SMSG_ITEM_TEXT_QUERY_RESPONSE = 0x244, CMSG_MAIL_TAKE_MONEY = 0x245,
     CMSG_MAIL_TAKE_ITEM = 0x246, CMSG_MAIL_MARK_AS_READ = 0x247, CMSG_MAIL_DELETE = 0x249, SMSG_RECEIVED_MAIL = 0x285,
+    // WoWVita: reading (vMaNGOS ItemHandler HandleReadItem / HandlePageTextQueryOpcode, GameObject::Use TEXT / GOOBER)
+    CMSG_PAGE_TEXT_QUERY = 0x05A, SMSG_PAGE_TEXT_QUERY_RESPONSE = 0x05B, CMSG_READ_ITEM = 0x0AD, SMSG_READ_ITEM_OK = 0x0AE,
+    SMSG_READ_ITEM_FAILED = 0x0AF, SMSG_GAMEOBJECT_PAGETEXT = 0x1DF,
 };
 constexpr uint32_t kPostage = 30;   // copper per letter
 
@@ -50,6 +53,50 @@ const std::string* GameSession::mailText(uint32_t textId, uint32_t mailId, uint3
         send(CMSG_ITEM_TEXT_QUERY, w.b, nowMs);
     }
     return nullptr;
+}
+
+// ------------------------------------------------------------------ WoWVita: reading
+void GameSession::readItem(const InvItem& it, uint32_t nowMs) {
+    Writer w;
+    w.u8(it.bag);
+    w.u8(it.slot);
+    send(CMSG_READ_ITEM, w.b, nowMs);
+    readingEntry_ = it.entry;
+}
+
+void GameSession::openBook(const std::string& title, uint32_t firstPage, uint32_t nowMs) {
+    if (!firstPage) return;
+    book = BookWindow();
+    book.open = true;
+    book.title = title;
+    book.page = firstPage;
+    uint32_t next = 0;
+    pageText(firstPage, &next, nowMs);   // (asks now)
+}
+
+const std::string* GameSession::pageText(uint32_t pageId, uint32_t* next, uint32_t nowMs) {
+    if (next) *next = 0;
+    if (!pageId) return nullptr;
+    auto it = pages_.find(pageId);
+    if (it != pages_.end()) {
+        if (next) *next = it->second.next;
+        if (it->second.next && !pages_.count(it->second.next)) pageText(it->second.next, nullptr, nowMs);   // the next one ahead
+        return &it->second.text;
+    }
+    if (pagesAsked_.insert(pageId).second) {
+        Writer w;
+        w.u32(pageId);
+        send(CMSG_PAGE_TEXT_QUERY, w.b, nowMs);
+    }
+    return nullptr;
+}
+
+void GameSession::bookNext(uint32_t nowMs) {
+    uint32_t next = 0;
+    if (!pageText(book.page, &next, nowMs) || !next) return;
+    book.back.push_back(book.page);
+    book.page = next;
+    pageText(next, nullptr, nowMs);
 }
 
 void GameSession::takeMailMoney(uint32_t mailId, uint32_t nowMs) {
@@ -142,6 +189,40 @@ bool GameSession::handleMail(uint16_t op, const Bytes& data, uint32_t nowMs) {
                 if (m.sender) playerName(m.sender, nowMs);
                 if (m.item) itemInfo(m.item);
             }
+            return true;
+        }
+        case SMSG_PAGE_TEXT_QUERY_RESPONSE: {   // u32 page, text, u32 next page
+            const uint32_t id = r.u32();
+            Page pg;
+            pg.text = r.cstr();
+            pg.next = r.u32();
+            if (!id) return true;
+            if (r.bad) pg.next = 0;
+            pages_[id] = pg;
+            return true;
+        }
+        case SMSG_READ_ITEM_OK: {   // u64 the item: its template names the first page
+            const uint64_t guid = r.u64();
+            uint32_t entry = readingEntry_;
+            for (const InvItem& it : inventory())
+                if (it.guid == guid) entry = it.entry;
+            const ItemInfo* ii = itemInfoIfKnown(entry);
+            if (ii && ii->pageText) openBook(ii->name, ii->pageText, nowMs);
+            readingEntry_ = 0;
+            return true;
+        }
+        case SMSG_READ_ITEM_FAILED:
+            readingEntry_ = 0;
+            fail("You can't read that.", nowMs);
+            return true;
+        case SMSG_GAMEOBJECT_PAGETEXT: {   // u64 the object: a text (type 9, page in data0) or a goober (10, page in data7)
+            const uint64_t guid = r.u64();
+            const WorldObject* o = objects.find(guid);
+            if (!o) return true;
+            const ObjectTable::GoInfo* gi = objects.goInfo(o->entry());
+            if (!gi) return true;
+            const uint32_t page = gi->type == 9 ? gi->data[0] : gi->type == 10 ? gi->data[7] : 0;
+            openBook(o->name.empty() ? objects.nameOf(guid) : o->name, page, nowMs);
             return true;
         }
         case SMSG_ITEM_TEXT_QUERY_RESPONSE: {

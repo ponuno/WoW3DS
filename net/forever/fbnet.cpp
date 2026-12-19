@@ -408,7 +408,7 @@ bool BnetLogin::realmList(std::vector<RealmInfo>& out, std::string& err) {
                     ri.build = (uint32_t)v->numOr("versionBuild", 0);
                     char b[48];
                     snprintf(b, sizeof b, "%d.%d.%d.%u", (int)v->numOr("versionMajor", 0), (int)v->numOr("versionMinor", 0),
-                             (int)v->numOr("versionRevision", 0), ri.build);
+                             (int)v->numOr("versionRevision", 0), (unsigned)ri.build);
                     ri.versionText = b;
                 }
                 if (const Json* cs = jc.get("counts"))

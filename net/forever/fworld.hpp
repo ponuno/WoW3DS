@@ -16,6 +16,8 @@
 
 #include "fbase.hpp"
 #include "fbnet.hpp"
+#include "fcharacter.hpp"
+#include "fupdate.hpp"
 
 namespace wf {
 
@@ -24,11 +26,12 @@ namespace op {
 constexpr uint32_t SMSG_AUTH_CHALLENGE = 0x4E0000, SMSG_ENTER_ENCRYPTED_MODE = 0x4E0004, SMSG_PONG = 0x4E0009,
                    SMSG_COMPRESSED_PACKET = 0x4E000E, SMSG_MULTIPLE_PACKETS = 0x4E000D, SMSG_AUTH_RESPONSE = 0x470001,
                    SMSG_ENUM_CHARACTERS_RESULT = 0x470018, SMSG_CREATE_CHAR = 0x4701AC, SMSG_CHARACTER_LOGIN_FAILED = 0x4701B0,
-                   SMSG_LOGIN_VERIFY_WORLD = 0x47002F, SMSG_SUSPEND_COMMS = 0x4E0005, SMSG_RESUME_COMMS = 0x4E0006, SMSG_CONNECT_TO = 0x4E0008;
+                   SMSG_LOGIN_VERIFY_WORLD = 0x47002F, SMSG_UPDATE_OBJECT = 0x5E0000, SMSG_TIME_SYNC_REQUEST = 0x600000,
+                   SMSG_SUSPEND_COMMS = 0x4E0005, SMSG_RESUME_COMMS = 0x4E0006, SMSG_CONNECT_TO = 0x4E0008;
 constexpr uint32_t CMSG_AUTH_SESSION = 0x460001, CMSG_ENTER_ENCRYPTED_MODE_ACK = 0x460005, CMSG_PING = 0x460006,
                    CMSG_LOG_DISCONNECT = 0x460007, CMSG_ENUM_CHARACTERS = 0x440014, CMSG_KEEP_ALIVE = 0x4400AB,
                    CMSG_PLAYER_LOGIN = 0x440016, CMSG_CREATE_CHARACTER = 0x440070, CMSG_SUSPEND_COMMS_ACK = 0x460000,
-                   CMSG_AUTH_CONTINUED_SESSION = 0x460003, CMSG_QUEUED_MESSAGES_END = 0x46000B;
+                   CMSG_AUTH_CONTINUED_SESSION = 0x460003, CMSG_QUEUED_MESSAGES_END = 0x46000B, CMSG_TIME_SYNC_RESPONSE = 0x42005C;
 }
 const char* serverOpcodeName(uint32_t op);   // "SMSG_..." or nullptr
 const char* clientOpcodeName(uint32_t op);
@@ -56,8 +59,6 @@ struct WorldPacket {
     bool compressed = false;    // came inside SMSG_COMPRESSED_PACKET
 };
 
-struct EnumCharacter { std::string name; uint32_t level = 0; std::string note; };
-
 class WorldProbe {
 public:
     WorldProbe();
@@ -73,12 +74,23 @@ public:
     std::string createName;
     uint8_t createRace = 1, createClass = 1, createSex = 0;   // human warrior, male
     bool enter = false;
+    Bytes enterGuid;          // packed 16-byte GUID; empty selects the first character in the list
+    bool stopAfterWorld = false;   // proof-of-entry mode: return as soon as LOGIN_VERIFY_WORLD arrives
     uint32_t createResult() const { return createResult_; }   // SMSG_CREATE_CHAR code (24 = success), 0xFFFFFFFF = none
     bool enteredWorld() const { return enteredWorld_; }
+    uint32_t mapId() const { return mapId_; }
+    const float* position() const { return pos_; }
+    float orientation() const { return orient_; }
     uint32_t authResult() const { return authResult_; }
     const std::vector<EnumCharacter>& characters() const { return chars_; }
     bool gotCharacters() const { return gotChars_; }
     int packetsIn() const { return packetsIn_; }
+    int updatePackets() const { return updatePackets_; }
+    size_t objectsSeen() const { return objectsSeen_; }
+    size_t unitsSeen() const { return unitsSeen_; }
+    size_t gameObjectsSeen() const { return gameObjectsSeen_; }
+    size_t valuesSeen() const { return valuesSeen_; }
+    const std::string& lastUpdateError() const { return lastUpdateError_; }
 private:
     struct Impl;
     std::unique_ptr<Impl> d_;
@@ -86,8 +98,13 @@ private:
     std::vector<EnumCharacter> chars_;
     bool gotChars_ = false;
     int packetsIn_ = 0;
+    int updatePackets_ = 0;
+    size_t objectsSeen_ = 0, unitsSeen_ = 0, gameObjectsSeen_ = 0, valuesSeen_ = 0;
+    std::string lastUpdateError_;
     uint32_t createResult_ = 0xFFFFFFFF;
     bool enteredWorld_ = false;
+    uint32_t mapId_ = 0;
+    float pos_[3] = {}, orient_ = 0;
     void say(const std::string& s) { if (log) log(s); }
 };
 
@@ -100,13 +117,5 @@ public:
 private:
     FILE* f_ = nullptr;
 };
-
-// What can be read of SMSG_ENUM_CHARACTERS_RESULT without the Classic layout: the counts in front, then names guessed from
-// the printable runs (the probe's report says so).
-// firstGuid (optional, 16 bytes): the GUID of the first character, which the list opens with (the retail layout of CharacterInfoBasic).
-void parseEnumCharacters(const Bytes& data, std::vector<EnumCharacter>& out, std::string& summary, uint8_t* firstGuid = nullptr, uint32_t* count = nullptr);
-// The 128-bit GUID of the Forever world protocol: u16 mask (bit i = byte i is present), then the present bytes; mask bit 15 = it is not empty.
-bool readGuid(In& in, uint8_t out[16]);
-void writeGuid(Out& o, const uint8_t g[16]);
 
 }  // namespace wf

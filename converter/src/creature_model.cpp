@@ -108,9 +108,28 @@ std::vector<uint8_t> buildCreatureBlob(const wowee::pipeline::M2Model& m, int ma
     std::vector<Sub> subs;
     std::vector<W3dCreatureTex> texTable;
     std::map<std::pair<uint8_t, uint32_t>, uint16_t> texIndex;
+    // WoWVita: a part whose transparency track is zero in every sequence is never seen in the game (the Voidwalker's second pair of
+    // bracers, floating over its head, was drawn): such batches are left out
+    auto neverVisible = [&](const wowee::pipeline::M2Batch& b) {
+        if (b.transparencyIndex >= m.textureWeightLookup.size()) return false;
+        const int w = m.textureWeightLookup[b.transparencyIndex];
+        if (w < 0 || (size_t)w >= m.textureWeightTracks.size()) return false;
+        using namespace wowee::rendering::m2_track;
+        const float fb = (size_t)w < m.textureWeights.size() ? m.textureWeights[(size_t)w] : 1.0f;
+        const size_t ns = std::max<size_t>(1, m.sequences.size());
+        for (size_t sq = 0; sq < ns; ++sq) {
+            const uint32_t dur = sq < m.sequences.size() ? m.sequences[sq].duration : 0;
+            for (int k = 0; k <= 8; ++k) {
+                const float tt = (float)dur * (float)k / 8.0f;
+                if (sampleFloat(m.textureWeightTracks[(size_t)w], (int)sq, tt, tt, m.globalSequenceDurations, fb) > 0.02f) return false;
+            }
+        }
+        return true;
+    };
     for (const auto& b : m.batches) {
         if (b.submeshLevel != 0) continue;
         if ((size_t)b.indexStart + b.indexCount > m.indices.size() || b.indexCount < 3) continue;
+        if (neverVisible(b)) { ++info.hiddenBatches; continue; }
         Sub s{};
         uint16_t blend = 0, mflags = 0;
         if (b.materialIndex < m.materials.size()) {

@@ -520,8 +520,10 @@ bool ObjectTable::parseUpdate(const uint8_t* p, size_t n, uint32_t nowMs) {
                 uint64_t g = r.packedGuid();
                 { BlockNote bn; bn.type = 0; bn.guid = g; noteBlock(bn); }   // 7.28
                 WorldObject* o = find(g);
+                const uint32_t entryWas = o ? o->entry() : 0;
                 if (!parseFields(r, o)) { stats.lastError = "VALUES block truncated"; return false; }
                 if (o) applyNames(*o);
+                if (o && o->entry() != entryWas && entryWas) created_.push_back(g);   // (Creature::UpdateEntry: ask for the new template)
                 break;
             }
             case UPD_MOVEMENT: {
@@ -751,7 +753,8 @@ bool ObjectTable::handle(uint16_t op, const Bytes& data, uint32_t nowMs) {
             r.cstr(); r.cstr(); r.cstr();
             std::string sub = r.cstr();
             creatureNames_[entry] = {name, sub};
-            r.u32();   // type flags
+            const uint32_t tflags = r.u32();   // type flags (0x1 tameable, 0x100 herb, 0x200 mine)
+            if (!r.bad) creatureTypeFlags_[entry] = tflags;
             const uint32_t ctype = r.u32();
             r.u32();   // family
             const uint32_t rank = r.u32();

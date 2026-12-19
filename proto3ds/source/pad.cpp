@@ -40,6 +40,7 @@ bool PadConfig::load(const char* path) {
         else if (!strcmp(key, "invert")) invertY = v != 0;
         else if (!strcmp(key, "camspeed") && v >= 0.3f && v <= 6.0f) camSpeed = v;
         else if (!strcmp(key, "tracker")) questTracker = v != 0;
+        else if (!strcmp(key, "minimap")) minimap = v != 0;
         else if (!strcmp(key, "language")) lang = v <= 0.0f ? 0 : v >= 4.0f ? 4 : (int)(v + 0.5f);   // 7.15: 0 en, 1 ru, 2 es, 3 de, 4 fr
         else if (!strcmp(key, "dist") && v >= 0 && v <= 3) drawDist = (int)v;
         else if (!strcmp(key, "horizon") && v >= 0 && v <= 2) horizon = (int)v;
@@ -88,7 +89,7 @@ std::string PadConfig::text() const {
     n += snprintf(b + n, sizeof b - (size_t)n, "music %d\nsfx %d\nambience %d\ntopmode %d\nfsr %d\neffects %d\nstats %d\nground %d\nperflog %d\ngpuearly %d\nvsync %d\nfadein %d\nhorizon %d\nstaticbatch %d\nlodpx %.2f\ndoodadrange %.1f\ndoodadwide %.2f\npvs %d\ninteriors %d\nhlod %d\n", musicVol, sfxVol,
             ambVol, topMode, fsr, effects, showStats ? 1 : 0, groundCast, perfLog ? 1 : 0, gpuKick ? 1 : 0, vsync ? 1 : 0, fadeIn ? 1 : 0, horizon,
             staticBatch ? 1 : 0, lodPixels, doodadRange, doodadWide, pvs ? 1 : 0, interiorFar ? 1 : 0, hlod);
-    if (n < (int)sizeof b) n += snprintf(b + n, sizeof b - (size_t)n, "pace %d\nautodetail %d\nghostfog %.2f\n", pace, autoDetail ? 1 : 0, ghostFog);   // 6.71
+    if (n < (int)sizeof b) n += snprintf(b + n, sizeof b - (size_t)n, "pace %d\nautodetail %d\nghostfog %.2f\nminimap %d\n", pace, autoDetail ? 1 : 0, ghostFog, minimap ? 1 : 0);   // 6.71
     return std::string(b, (size_t)std::max(0, std::min(n, (int)sizeof b - 1)));
 }
 
@@ -123,6 +124,30 @@ PadOut Pad::update(const PadInput& in, const PadConfig& cfg, bool inCombat, floa
         i.held &= ~(u32)(KEY_DLEFT | KEY_DRIGHT | KEY_DUP | KEY_DDOWN);
     }
     PadOut o = cfg.scheme == PadScheme::Old3DS ? old3ds(i, cfg, camYaw, dt) : new3ds(i, cfg, inCombat, camYaw, dt);
+    // WoWVita auto run, adapted to the 3DS: hold Y alone for more than a second on the New 3DS scheme (hold SELECT alone
+    // on the Old 3DS, where Y holds the camera) toggles it; any stick / turn movement ends it. Releasing the button ends
+    // the hold without toggling again.
+    {
+        const bool newScheme = cfg.scheme != PadScheme::Old3DS;
+        const bool yHold = newScheme && (i.held & KEY_Y) && !(i.held & (KEY_L | KEY_R | KEY_ZL | KEY_ZR | KEY_SELECT));
+        if (yHold) {
+            yRunMs_ += (uint32_t)(dt * 1000.0f);
+            if (!yRunDone_ && yRunMs_ > 1000) { yRunDone_ = true; autoRun_ = !autoRun_; }
+        } else { yRunMs_ = 0; yRunDone_ = false; }
+        const bool selHold = (in.held & KEY_SELECT) && !(in.held & (KEY_L | KEY_R | KEY_DLEFT | KEY_DRIGHT | KEY_DUP | KEY_DDOWN));
+        if (selHold && (!newScheme || !(i.held & KEY_Y))) {
+            selectRunMs_ += (uint32_t)(dt * 1000.0f);
+            if (!selectRunDone_ && selectRunMs_ > 1000) { selectRunDone_ = true; autoRun_ = !autoRun_; }
+        } else { selectRunMs_ = 0; selectRunDone_ = false; }
+        if (autoRun_) {
+            if (o.dir != 0 || o.turn != 0) autoRun_ = false;
+            else {
+                o.dir = w3n::MoveFlag::Forward;
+                o.walk = false;
+                if (newScheme) { o.faceYaw = true; o.yaw = camYaw; }
+            }
+        }
+    }
     o.tabDelta = tabs.tabDelta;
     o.freeCamera = tabs.freeCamera;
     return o;

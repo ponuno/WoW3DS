@@ -7,6 +7,11 @@
 
 namespace wf {
 
+// Cooperative cancellation for the blocking Forever probe while it runs on the 3DS worker thread.
+void resetNetworkCancel();
+void cancelNetwork();
+bool networkCancelled();
+
 // One connection: plain TCP or TLS. TLS checks the server's certificate only with a CA file (the private servers sign
 // their own); without one it is not checked (as the probe's purpose is to see the protocol, the log says so).
 class Conn {

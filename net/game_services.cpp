@@ -19,6 +19,7 @@ enum : uint16_t {
     CMSG_AUTOSTORE_BANK_ITEM = 0x282, CMSG_AUTOBANK_ITEM = 0x283,
     CMSG_LEARN_TALENT = 0x251,
     CMSG_UNLEARN_SKILL = 0x202,
+    MSG_TALENT_WIPE_CONFIRM = 0x2AA,   // server: u64 trainer, u32 cost; the client answers with the same opcode and u64 trainer
 };
 constexpr uint16_t kCharacterPoints1 = 1102;   // PLAYER_CHARACTER_POINTS1
 
@@ -242,9 +243,26 @@ int GameSession::checkAreaTriggers(const float pos[3], uint32_t nowMs) {
     return (int)entered.size();
 }
 
+void GameSession::acceptTalentWipe(uint32_t nowMs) {
+    if (!wipeNpc) return;
+    Writer w;
+    w.u64(wipeNpc);
+    send(MSG_TALENT_WIPE_CONFIRM, w.b, nowMs);
+    wipeNpc = 0;
+    wipeCost = 0;
+}
+
 bool GameSession::handleServices(uint16_t op, const Bytes& data, uint32_t nowMs) {
     Reader r(data);
     switch (op) {
+        case MSG_TALENT_WIPE_CONFIRM: {   // the class trainer's "unlearn talents": the server waits for our yes
+            const uint64_t g = r.u64();
+            const uint32_t cost = r.u32();
+            if (r.bad) return true;
+            wipeNpc = g;
+            wipeCost = cost;
+            return true;
+        }
         case SMSG_AREA_TRIGGER_MESSAGE: {   // u32 length, string: "You must be level 55 to enter." (a locked door)
             r.u32();
             std::string text = r.cstr();
@@ -292,6 +310,36 @@ bool GameSession::handleServices(uint16_t op, const Bytes& data, uint32_t nowMs)
         default:
             return false;
     }
+}
+
+// ------------------------------------------------------------------ the zone, skinning
+void GameSession::noteZone(uint32_t zone, uint32_t nowMs) {
+    if (!zone || zone == zoneSent_) return;
+    zoneSent_ = zone;
+    Writer w;
+    w.u32(zone);
+    send(0x1F4, w.b, nowMs);   // CMSG_ZONEUPDATE
+}
+
+bool GameSession::canSkin(const WorldObject& o) const {
+    if (!o.isUnitLike() || !o.dead() || !(o.field(UF::UNIT_FLAGS) & 0x04000000u) || (o.field(UF::UNIT_DYNAMIC_FLAGS) & 1)) return false;
+    const uint32_t tf = objects.creatureTypeFlags(o.entry());
+    if (tf & 0x100) return knowsSpell(2366) || knowsSpell(2368) || knowsSpell(3570) || knowsSpell(11993);   // Herb Gathering
+    if (tf & 0x200) return knowsSpell(2575) || knowsSpell(2576) || knowsSpell(3564) || knowsSpell(10248);   // Mining
+    return knowsSpell(8613);   // Skinning
+}
+
+const char* GameSession::skinVerb(const WorldObject& o) const {
+    const uint32_t tf = objects.creatureTypeFlags(o.entry());
+    return (tf & 0x100) ? "Herb" : (tf & 0x200) ? "Mine" : "Skin";
+}
+
+void GameSession::skin(uint64_t corpse, uint32_t nowMs) {
+    Writer w;
+    w.u32(8613);   // Skinning (the one spell of every rank; the skill decides)
+    w.u16(0x0002);
+    w.packedGuid(corpse);
+    send(0x12E, w.b, nowMs);   // CMSG_CAST_SPELL
 }
 
 }  // namespace w3n

@@ -1,0 +1,100 @@
+"""Language-package text sections: personalities, deterministic templates, intent phrases.
+
+The C++ brain reads these from `party_en.w3lang`. Templates use `{pct}`, `{hp}`, `{name}`,
+`{target}`, `{count}`, `{item}` and `{reason}`, filled from authoritative game state.
+"""
+
+PERSONALITIES = [
+    ("warrior", "Brom", "warrior", "confident", "protective,direct,tactical"),
+    ("priest", "Elara", "priest", "supportive", "calm,caring,cautious"),
+    ("mage", "Mira", "mage", "sarcastic", "intelligent,sarcastic,curious,arrogant"),
+    ("rogue", "Rik", "rogue", "opportunistic", "independent,sarcastic,greedy"),
+]
+
+# intent | personality | template
+TEMPLATES = [
+    ("fallback", "confident", "Understood."),
+    ("fallback", "supportive", "Of course."),
+    ("fallback", "sarcastic", "Fine."),
+    ("fallback", "opportunistic", "As you say."),
+    ("greet", "confident", "I am here. What do you need?"),
+    ("greet", "supportive", "I am here. How are you feeling?"),
+    ("greet", "sarcastic", "You interrupted a thought. Make it good."),
+    ("greet", "opportunistic", "I am here. What is it worth?"),
+    ("status_mana", "confident", "I do not use mana."),
+    ("status_mana", "supportive", "I have {pct}% mana. Ready when you are."),
+    ("status_mana", "sarcastic", "{pct}% mana. Try not to waste it."),
+    ("status_mana", "opportunistic", "Enough. I pace myself."),
+    ("status_health", "confident", "I am at {hp}% health. Still standing."),
+    ("status_health", "supportive", "{hp}% health. I will manage."),
+    ("status_health", "sarcastic", "{hp}%. I have had worse."),
+    ("status_health", "opportunistic", "{hp}% health. Do not ask twice."),
+    ("ready", "confident", "Ready. My shield is up."),
+    ("ready", "supportive", "I have enough mana. Let us go."),
+    ("ready", "sarcastic", "Ready. Try to keep up."),
+    ("ready", "opportunistic", "Ready. The question is whether you are."),
+    ("why_not_attacking", "confident", "{reason}"),
+    ("why_not_attacking", "supportive", "{reason}"),
+    ("why_not_attacking", "sarcastic", "{reason}"),
+    ("why_not_attacking", "opportunistic", "{reason}"),
+    ("give_junk", "confident", "Take the scraps. I keep the shield."),
+    ("give_junk", "supportive", "Take what you need. I travel light."),
+    ("give_junk", "sarcastic", "Fine. Take the failed experiments."),
+    ("give_junk", "opportunistic", "I will get that ready."),
+    ("give_junk_done", "confident", "Gave you {count} items."),
+    ("give_junk_done", "supportive", "Gave you {count} items. Use them well."),
+    ("give_junk_done", "sarcastic", "Gave you {count} items. Try not to sell the good one."),
+    ("give_junk_done", "opportunistic", "Gave you {count} items. That was expensive."),
+    ("role_changed", "confident", "I will {role}."),
+    ("role_changed", "supportive", "I will {role}."),
+    ("role_changed", "sarcastic", "Fine. I will {role}."),
+    ("role_changed", "opportunistic", "I will {role}. For now."),
+    ("auto_changed", "confident", "Auto equip is {state}."),
+    ("auto_changed", "supportive", "Auto equip is {state}."),
+    ("auto_changed", "sarcastic", "Auto equip is {state}. Happy?"),
+    ("auto_changed", "opportunistic", "Auto equip is {state}. Do not blame me."),
+    ("loot_changed", "confident", "Loot mode: {state}."),
+    ("loot_changed", "supportive", "Loot mode: {state}."),
+    ("loot_changed", "sarcastic", "Loot mode: {state}. Thrilling."),
+    ("loot_changed", "opportunistic", "Loot mode: {state}. I like it."),
+    ("clarify", "confident", "Say that again. Do you want me to fight or fall back?"),
+    ("clarify", "supportive", "I want to help. Which companion, and what should they do?"),
+    ("clarify", "sarcastic", "You will have to be more specific."),
+    ("clarify", "opportunistic", "I need a name and an action."),
+    ("trade_open", "confident", "Trade is open."),
+    ("trade_open", "supportive", "Trade is open."),
+    ("trade_open", "sarcastic", "Trade is open. Try to be quick."),
+    ("trade_open", "opportunistic", "Trade is open. Show me the goods."),
+    ("thanks", "confident", "That is what I am here for."),
+    ("thanks", "supportive", "You are welcome. Stay safe."),
+    ("thanks", "sarcastic", "Yes, I am amazing. You are welcome."),
+    ("thanks", "opportunistic", "You can repay me in loot."),
+    ("joke", "confident", "My humor is like my armor. Heavy."),
+    ("joke", "supportive", "Laughter is good for the soul. So is mana."),
+    ("joke", "sarcastic", "Your DPS is the joke."),
+    ("joke", "opportunistic", "I stole the punchline. You will never see it again."),
+    ("low_mana", "confident", "The healer is low on mana. Hold the pull."),
+    ("low_mana", "supportive", "I need a moment to recover."),
+    ("low_mana", "sarcastic", "My mana is low. Do not make me walk."),
+    ("low_mana", "opportunistic", "Give the healer a moment."),
+    ("level_up", "confident", "Stronger already. Good."),
+    ("level_up", "supportive", "Well done. I am proud of you."),
+    ("level_up", "sarcastic", "A new spell. Try not to waste it."),
+    ("level_up", "opportunistic", "More levels. More opportunities."),
+    ("rare_loot", "confident", "A fine piece. Use it well."),
+    ("rare_loot", "supportive", "Let us be fair about it."),
+    ("rare_loot", "sarcastic", "Finally, something worth carrying."),
+    ("rare_loot", "opportunistic", "I saw it first. That counts."),
+    ("wipe", "confident", "Reset. We try again."),
+    ("wipe", "supportive", "We will do better. Breathe."),
+    ("wipe", "sarcastic", "That was educational. Painfully so."),
+    ("wipe", "opportunistic", "At least the walk back is quiet."),
+]
+
+
+def template_lines():
+    return "\n".join(f"{i}|{p}|{t}" for i, p, t in TEMPLATES) + "\n"
+
+
+def personality_lines():
+    return "\n".join("|".join(p) for p in PERSONALITIES) + "\n"

@@ -56,7 +56,7 @@ void writeFile() {
 
 void handler(ERRF_ExceptionInfo* ex, CpuRegisters* r) {
     g_len = 0;
-    put("w3dproto crash (stage 6.31)\n");
+    put("w3dproto crash (handler 6.31; offline P7.2)\n");
     static const char* kType[] = {"prefetch abort", "data abort", "undefined instruction", "VFP"};
     put("type: "); put((u32)ex->type < 4u ? kType[(u32)ex->type] : "?"); put("\n");
     kv("FSR", ex->fsr); kv("FAR", ex->far); kv("FPEXC", ex->fpexc);

@@ -68,7 +68,27 @@ int main() {
     CHECK(s.mover.info().x == 10 && s.mover.info().y == 20 && s.mover.info().z == 30,
           "the mover kept the last world position, not the offset on the transport");
 
+    // vMaNGOS sends SMSG_TRANSFER_PENDING without the entry on some paths (the Booty Bay -> Ratchet ship): riding a
+    // transport, a new world with a deck offset is still the offset on that transport.
+    s.mover.setTransport(ship, 1.5f, -2, 3.25f, 0.75f, 4500);
+    {
+        Writer w;
+        w.u32(1);
+        s.handle(0x03F, w.b, 4600);
+    }
+    s.takeTransferPending(&m);
+    {
+        Writer w;
+        w.u32(1);
+        w.f32(-16.0f); w.f32(-7.5f); w.f32(-15.3f); w.f32(0.5f);
+        s.handle(0x03E, w.b, 4700);
+    }
+    CHECK(s.takeTransportSpawn(&ts) && ts.entry == 176495 && ts.lx == -16.0f && ts.lz == -15.3f,
+          "no entry in the transfer, but riding: the new world's offset is kept on the same transport");
+    CHECK(!s.takeTeleport(p, &o), "and is not taken as a world position");
+
     // After the transport new world the entry is forgotten: the next one is an ordinary transfer again.
+    s.mover.clearTransport(4800);   // (stepped off)
     {
         Writer w;
         w.u32(1);

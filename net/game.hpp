@@ -140,8 +140,17 @@ public:
     bool hidden(uint32_t id) const { return hidden_.count(id) != 0; }
     void addHidden(uint32_t id) { hidden_.insert(id); }
     size_t passiveCount() const { return passive_.size(); }
+    // WoWVita: the other spells of the same name and rank - a trainer's teaching spell has no text of its own, the spell it
+    // teaches (spells.txt names it after that one) does
+    std::vector<uint32_t> sameNamed(uint32_t id) const;
+    // WoWVita: the cost of a spell (spells.txt "@cost id power amount perLevel"; power 0 mana, 1 rage in tenths, 2 focus, 3 energy)
+    struct Cost { uint8_t power = 0; uint32_t amount = 0, perLevel = 0; };
+    const Cost* cost(uint32_t id) const { auto it = cost_.find(id); return it == cost_.end() ? nullptr : &it->second; }
+    void addCost(uint32_t id, const Cost& c) { cost_[id] = c; }
+    size_t costCount() const { return cost_.size(); }
     SpellNames();
 private:
+    std::unordered_map<uint32_t, Cost> cost_;   // WoWVita
     std::unordered_set<uint32_t> passive_;
     std::unordered_set<uint32_t> hidden_;
     std::unordered_map<uint32_t, Range> range_;
@@ -176,6 +185,7 @@ struct CastState {
     uint32_t spell = 0, startMs = 0, durMs = 0;   // durMs 0 = instant / unknown
     uint64_t target = 0;                           // SpellCastTargets unit / object (0 = itself / the ground)
     bool predicted = false;                        // 6.64: started by us on send (cast time from spells.txt), not yet confirmed by SMSG_SPELL_START
+    bool channel = false;                          // a channel (MSG_CHANNEL_START): the bar drains
 };
 
 // ---------------------------------------------------------------- items (stage 5.10)
@@ -193,6 +203,8 @@ struct ItemInfo {
     int32_t statType[10] = {0}, statValue[10] = {0};   // ItemModType (3 agility, 4 strength, 5 intellect, 6 spirit, 7 stamina)
     int32_t resist[6] = {0};            // holy, fire, nature, frost, shadow, arcane
     uint32_t requiredSkill = 0, requiredSkillRank = 0, maxCount = 0, startQuest = 0, lockId = 0;
+    uint32_t pageText = 0;              // WoWVita: the first page of a book / letter (0: nothing to read)
+    bool readable() const { return pageText != 0; }
     bool openable() const { return (flags & 0x4) != 0 || lockId != 0; }   // ITEM_FLAG_LOOTABLE / locked: "Right click to open"
     bool missing = false;               // the server does not know the entry
     bool usable() const;                // has an on-use spell (food, potions, hearthstone ...)
@@ -552,6 +564,8 @@ public:
     void attach(WorldClient& wc, uint32_t nowMs);
     void detach();
     bool attached() const { return wc_ != nullptr; }
+    // True when the packets come from OfflineWorldCore (no socket): enables the companion panel.
+    bool offline() const { return wc_ && wc_->packetSink != nullptr; }
     // Sends queued movement packets and object queries.
     void update(uint32_t nowMs);
 
@@ -595,7 +609,7 @@ public:
     Mover mover;
 
     struct Stats {
-        uint32_t teleports = 0, newWorlds = 0, speedChanges = 0, roots = 0, queries = 0, packetsOut = 0, flagAcks = 0, areaTriggers = 0;
+        uint32_t teleports = 0, newWorlds = 0, transportTransfersInferred = 0, speedChanges = 0, roots = 0, queries = 0, packetsOut = 0, flagAcks = 0, areaTriggers = 0;
         uint32_t addonMessages = 0;   // 6.99: SMSG_MESSAGECHAT in LANG_ADDON (not shown)
     } stats;
 
@@ -780,6 +794,7 @@ public:
     static uint32_t textEmoteId(const std::string& cmd);
     void textEmote(uint32_t textEmoteId, uint32_t nowMs);
     void setStandState(uint8_t state, uint32_t nowMs);
+    uint8_t standStateServer_ = 0;   // the last SMSG_STANDSTATE_UPDATE
     // Sound events for the client (audio.cpp names: "coin", "questaccept", "questcomplete", "whisper", "invite",
     // "mail"); the touch-screen UI drains them every frame.
     std::vector<const char*> sounds;
@@ -919,6 +934,9 @@ public:
     // innkeepers: "Make this inn your home" -> SMSG_BINDER_CONFIRM -> CMSG_BINDER_ACTIVATE
     uint64_t binderConfirm = 0;
     void acceptBinder(uint32_t nowMs);
+    uint64_t wipeNpc = 0;                              // WoWVita: MSG_TALENT_WIPE_CONFIRM from a class trainer: asks to pay wipeCost and reset the talents
+    uint32_t wipeCost = 0;
+    void acceptTalentWipe(uint32_t nowMs);
 
     // ---- quests (stage 5.14)
     QuestDialog questDialog;
@@ -961,6 +979,7 @@ public:
     void inviteToGroup(const std::string& name, uint32_t nowMs);   // CMSG_GROUP_INVITE
     void answerGroupInvite(bool accept, uint32_t nowMs);           // CMSG_GROUP_ACCEPT / _DECLINE
     void leaveGroup(uint32_t nowMs);                   // CMSG_GROUP_DISBAND
+    void resetInstances(uint32_t nowMs);               // CMSG_RESET_INSTANCES (the dungeons you were in, not the raids you are bound to)
     void uninvite(const std::string& name, uint32_t nowMs);        // CMSG_GROUP_UNINVITE
     void promoteLeader(uint64_t guid, uint32_t nowMs); // CMSG_GROUP_SET_LEADER
     bool isLeader() const { return party.inGroup && party.leader == self_; }
@@ -1041,14 +1060,46 @@ public:
     uint32_t itemCount(uint32_t entry) const;            // how many of an item the bags hold (the backpack and the bags, not worn)
     // An enchant: CMSG_CAST_SPELL with TARGET_FLAG_ITEM and the item's guid; same checks as castSpell.
     bool castSpellOnItem(uint32_t spell, uint64_t itemGuid, uint32_t nowMs);
+    // Moving an item between bags: CMSG_SWAP_ITEM / CMSG_SWAP_INV_ITEM into the first free slot of the chosen bag
+    // (kBagSelf = the backpack, 19..22 = the bag in that slot).
+    struct BagSpace { uint8_t bag = kBagSelf; uint32_t capacity = 0, freeSlots = 0; };
+    std::vector<BagSpace> bagSpaces() const;
+    bool moveItemToBag(const InvItem& it, uint8_t dstBag, uint32_t nowMs);
+    // A spell that goes on an item (Disenchant, Pick Lock, a main-hand imbue): castSpell does not send it, it asks the UI
+    // for the item (takeItemPick); spellItemTargets lists the bag / worn items it may go on.
+    std::vector<InvItem> spellItemTargets(uint32_t spell) const;
+    uint32_t takeItemPick() { const uint32_t s = itemPick_; itemPick_ = 0; return s; }
+    uint32_t itemPick_ = 0;
     SpellDescTable spellDesc;                            // spelldesc.bin (6.20): descriptions of spells, numbers filled in
     struct SkillState { uint32_t id = 0; uint16_t value = 0, max = 0; int16_t tempBonus = 0, permBonus = 0; };
     std::vector<SkillState> playerSkills() const;        // the 128 skill slots of the player's fields, empty ones left out
     void unlearnSkill(uint32_t skill, uint32_t nowMs);   // CMSG_UNLEARN_SKILL (the server only allows the professions)
+    // CMSG_ZONEUPDATE when the zone under the character changes (the stock client sends it too)
+    void noteZone(uint32_t zone, uint32_t nowMs);
+    uint32_t zoneSent_ = 0;
+    // skinning: a looted corpse the server flagged skinnable (UNIT_FLAG_SKINNABLE) and the gathering spell we know
+    bool canSkin(const WorldObject& o) const;
+    const char* skinVerb(const WorldObject& o) const;   // Skin / Herb / Mine
+    void skin(uint64_t corpse, uint32_t nowMs);
     // ---- mail (UI stage 6)
     MailWindow mail;
     void openMailbox(uint64_t box, uint32_t nowMs);      // CMSG_GET_MAIL_LIST
     const std::string* mailText(uint32_t textId, uint32_t mailId, uint32_t nowMs);   // CMSG_ITEM_TEXT_QUERY (cached)
+    // WoWVita: reading - a book, a letter, a plaque. CMSG_READ_ITEM for an item (SMSG_READ_ITEM_OK opens it), a text
+    // object's use answers SMSG_GAMEOBJECT_PAGETEXT; the pages come from CMSG_PAGE_TEXT_QUERY (cached), each names the next
+    struct BookWindow {
+        bool open = false;
+        std::string title;
+        uint32_t page = 0;                   // the page shown
+        std::vector<uint32_t> back;          // the pages before it (Previous)
+    };
+    BookWindow book;
+    void readItem(const InvItem& it, uint32_t nowMs);
+    void openBook(const std::string& title, uint32_t firstPage, uint32_t nowMs);
+    const std::string* pageText(uint32_t pageId, uint32_t* next, uint32_t nowMs);   // nullptr: asked, not here yet
+    void bookNext(uint32_t nowMs);
+    void bookPrev() { if (!book.back.empty()) { book.page = book.back.back(); book.back.pop_back(); } }
+    void closeBook() { book = BookWindow(); }
     void takeMailMoney(uint32_t mailId, uint32_t nowMs);
     void takeMailItem(uint32_t mailId, uint32_t nowMs);
     void deleteMail(uint32_t mailId, uint32_t nowMs);
@@ -1139,6 +1190,10 @@ private:
     bool handleWater(uint16_t opcode, const Bytes& data, uint32_t nowMs);
     std::unordered_map<uint32_t, std::string> mailTexts_;
     std::unordered_set<uint32_t> mailTextAsked_;
+    struct Page { std::string text; uint32_t next = 0; };
+    std::unordered_map<uint32_t, Page> pages_;     // WoWVita: page texts
+    std::unordered_set<uint32_t> pagesAsked_;
+    uint32_t readingEntry_ = 0;                    // the item CMSG_READ_ITEM went out for
     void updateServices(uint32_t nowMs);                 // windows of NPCs / objects we walked away from close
     bool handleFactions(uint16_t opcode, const Bytes& data, uint32_t nowMs);
     bool handleVendor(uint16_t opcode, const Bytes& data, uint32_t nowMs);
@@ -1203,6 +1258,7 @@ private:
     // to attack stayed on. inCombat() counts that wish, so the client then sat in the combat stance, with the combat
     // controls and the Combat tab, until a relog. The spell id waits here until the target is in reach (game.cpp update).
     uint32_t attackAfterCast_ = 0;
+    uint32_t autoRepeat_ = 0;   // the Auto Shot / Shoot / Throw going on (pressed again: CMSG_CANCEL_AUTO_REPEAT_SPELL)
     uint32_t attackAfterCastMs_ = 0;   // when that deferral was made (it expires: the target may run away)
     bool followMoving_ = false;
     uint16_t attackError_ = 0;

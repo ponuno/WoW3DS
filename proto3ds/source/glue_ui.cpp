@@ -658,11 +658,12 @@ void GlueUi::bottomLogin(HudList& l, const GlueModel& m) {
     button(l, 90, 130, 140, 30, tr("Login", "Войти"), true, false);
     addBottom(90, 130, 140, 30, GlueAction::Login, 0, kButton);
     char p[32], g[32];
-    if (m.turtle) snprintf(p, sizeof p, "Turtle 1.18");   // 6.58: Turtle WoW clones (build 7272)
+    if (m.forever) snprintf(p, sizeof p, "Forever 1.60");
+    else if (m.turtle) snprintf(p, sizeof p, "Turtle 1.18");   // 6.58: Turtle WoW clones (build 7272)
     else snprintf(p, sizeof p, "%s %d", tr("Protocol", "Протокол"), m.protocol);
     snprintf(g, sizeof g, "%s %s", tr("Log", "Журнал"), m.packetLog ? tr("on", "вкл") : tr("off", "выкл"));
-    button(l, 8, 172, 98, 24, tr("Offline", "Без сети"), true, false);
-    addBottom(8, 172, 98, 24, GlueAction::Offline, 0, kButton);
+    button(l, 8, 172, 98, 24, m.offlineProfileName, true, false);
+    addBottom(8, 172, 98, 24, GlueAction::ToggleOfflineProfile, 0, kButton);
     button(l, 111, 172, 98, 24, p, true, false);
     addBottom(111, 172, 98, 24, GlueAction::ToggleProtocol, 0, kButton);
     button(l, 214, 172, 98, 24, g, true, false);

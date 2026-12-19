@@ -70,3 +70,64 @@ checked in as `tools/offline_train/sample/party.w3nn`, together with its `.golde
 * The benchmark (`w3doffline --bench`) compares deterministic and MLP controllers on held-out
   encounters. On the sample dataset both complete 20/20; no behavioural advantage was demonstrated,
   so the deterministic controller remains the default.
+
+---
+
+# W3GR: the recurrent tactical policy (Companion AI 2.0)
+
+`W3NN` stays the 24-feature compatibility fallback. The new recurrent path is **W3GR v1**:
+
+```
+64 features -> Dense 64 (ReLU) -> GRU 64 -> 8 tactical categories
+```
+
+One shared model, four independent GRU hidden states. Weights are INT8, activations Q14, and the
+Python reference (`w3gr.py`, also exposed as `w3gru.py`) executes exactly the same integer
+expressions as `net/offline/tactical_gru.cpp`.
+
+## Collect ordered sequences
+
+```bash
+build/offline/w3doffline --gen-sequences build/offline/sequences.csv 80 build/offline/offline_sample.w3do
+python tools/offline_train/collect_sequences.py --inspect build/offline/sequences.csv
+```
+
+Rows are `episode, bot, step, features(64), action, mask, reward, role`. Each `(episode, bot)`
+pair is one ordered sequence for truncated BPTT. The teacher is still the deterministic Utility AI.
+
+## Train, quantise, export
+
+```bash
+python tools/offline_train/train_tactical_gru.py \
+  --data build/offline/sequences.csv --out build/offline/party.w3gr \
+  --epochs 8 --chunk 32
+```
+
+The trainer uses masked cross-entropy (illegal actions get `-inf`), weights wipe episodes a little
+more heavily, and reports float and INT8 held-out accuracy. Export writes `party.w3gr` (29 808
+bytes) and `party.w3gr.golden`.
+
+## Evaluate what matters
+
+```bash
+python tools/offline_train/evaluate_tactical_gru.py \
+  --model build/offline/party.w3gr --data build/offline/sequences.csv \
+  --holdout 6 --golden build/offline/party.w3gr.golden
+```
+
+It reports legal-action rate (must be 100 %), per-role accuracy, action distribution and the share
+of decisions below the C++ confidence threshold (those fall back to W3NN, then Utility AI).
+
+## Runtime parity
+
+```bash
+build/offline/tactical_gru_test build/offline/party.w3gr build/offline/party.w3gr.golden
+```
+
+The C++ test checks the golden vectors, four independent states, per-companion resets, the 1 500-step
+chain cap, the checksum, and the 64/24 feature compatibility boundary.
+
+A trained sample (8 epochs, 20 episodes, 100 % held-out float and INT8 accuracy, 0 illegal actions,
+0 golden mismatches) is checked in as `tools/offline_train/sample/party.w3gr` with its `.golden` and
+`.report`. Accuracy on this small synthetic teacher set is not a claim of 3DS combat quality; the
+legal mask and deterministic fallbacks remain authoritative.

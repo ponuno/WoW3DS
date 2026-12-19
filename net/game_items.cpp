@@ -104,6 +104,7 @@ std::vector<std::string> itemTooltip(const ItemInfo& i, const InvItem* it, const
     if (i.maxCount == 1) out.push_back("Unique");
     if (i.startQuest) out.push_back("This Item Begins a Quest");
     if (i.openable()) out.push_back(i.lockId ? "Locked" : "Right Click to Open");
+    if (i.readable() && !i.openable()) out.push_back("<Right Click to Read>");
     std::string slot = i.inventoryType ? inventoryTypeName(i.inventoryType) : "";
     std::string type = itemSubclassName(i.cls, i.subclass);
     if (i.containerSlots && i.inventoryType == 18) { slot = std::to_string(i.containerSlots) + " Slot Bag"; type.clear(); }
@@ -333,6 +334,29 @@ std::vector<InvItem> GameSession::itemOnItemTargets(const InvItem& source) const
     return out;
 }
 
+// The items a spell from the spell book may go on. Disenchant: worn-out-able weapons and armour of green quality up (not worn);
+// Pick Lock: the locked boxes in the bags; the rest (an imbue, a poison) by the spell's own class / slot mask.
+std::vector<InvItem> GameSession::spellItemTargets(uint32_t spell) const {
+    std::vector<InvItem> out;
+    const SpellNames::ItemTarget* fit = spellNames.itemTarget(spell);
+    if (!fit) return out;
+    const std::string nm = spellNames.name(spell);
+    const bool lock = nm == "Pick Lock", dis = nm == "Disenchant";
+    for (const InvItem& it : inventory()) {
+        if (!it.guid) continue;
+        const ItemInfo* info = itemInfoIfKnown(it.entry);
+        if (lock) { if (info && info->lockId && !it.equipped()) out.push_back(it); continue; }
+        if (dis) {
+            if (info && !it.equipped() && info->equippable() && (info->cls == 2 || info->cls == 4) && info->quality >= 2 && info->quality <= 4 &&
+                info->inventoryType != 18 && info->inventoryType != 24)
+                out.push_back(it);
+            continue;
+        }
+        if (fitsOnItem(*fit, info, it)) out.push_back(it);
+    }
+    return out;
+}
+
 bool GameSession::itemOnItemTarget(const InvItem& source, InvItem* out) const {
     const uint32_t sp = itemOnItemSpell(source.entry);
     const SpellNames::ItemTarget* fit = sp ? spellNames.itemTarget(sp) : nullptr;
@@ -494,6 +518,63 @@ void GameSession::equipItem(const InvItem& it, uint32_t nowMs) {
     sound("equip");
 }
 
+std::vector<GameSession::BagSpace> GameSession::bagSpaces() const {
+    std::vector<BagSpace> out;
+    const WorldObject* me = selfObject();
+    if (!me) return out;
+    const std::vector<InvItem> inv = inventory();
+    BagSpace pack;
+    pack.bag = kBagSelf;
+    pack.capacity = kSlotBackpackEnd - kSlotBackpackFirst;
+    uint32_t used = 0;
+    for (const InvItem& it : inv) if (it.bag == kBagSelf && it.slot >= kSlotBackpackFirst) ++used;
+    pack.freeSlots = pack.capacity > used ? pack.capacity - used : 0;
+    out.push_back(pack);
+    for (uint8_t b = kSlotBagFirst; b < kSlotBackpackFirst; ++b) {
+        uint64_t g = (uint64_t)me->field((uint16_t)(UF::PLAYER_FIELD_INV_SLOT_HEAD + 2u * b)) |
+                     ((uint64_t)me->field((uint16_t)(UF::PLAYER_FIELD_INV_SLOT_HEAD + 2u * b + 1)) << 32);
+        const WorldObject* bag = g ? objects.find(g) : nullptr;
+        if (!bag || bag->type != ObjType::Container) continue;
+        BagSpace s;
+        s.bag = b;
+        s.capacity = std::min<uint32_t>(bag->field(UF::CONTAINER_FIELD_NUM_SLOTS), 36);
+        uint32_t u = 0;
+        for (const InvItem& it : inv) if (it.bag == b) ++u;
+        s.freeSlots = s.capacity > u ? s.capacity - u : 0;
+        out.push_back(s);
+    }
+    return out;
+}
+
+bool GameSession::moveItemToBag(const InvItem& it, uint8_t dstBag, uint32_t nowMs) {
+    if (it.equipped() || it.isBagSlot() || it.bag == dstBag) return false;
+    uint32_t first = 0, n = 0;
+    if (dstBag == kBagSelf) { first = kSlotBackpackFirst; n = kSlotBackpackEnd - kSlotBackpackFirst; }
+    else for (const BagSpace& s : bagSpaces()) if (s.bag == dstBag) n = s.capacity;
+    const std::vector<InvItem> inv = inventory();
+    int slot = -1;
+    for (uint32_t i = 0; i < n && slot < 0; ++i) {
+        const uint32_t sl = first + i;
+        bool taken = false;
+        for (const InvItem& o : inv) if (o.bag == dstBag && o.slot == sl) taken = true;
+        if (!taken) slot = (int)sl;
+    }
+    if (slot < 0) { fail(inventoryResultText(50 /* INVENTORY_FULL */), nowMs); return false; }
+    Writer w;
+    if (dstBag == kBagSelf && it.bag == kBagSelf) {   // CMSG_SWAP_INV_ITEM: u8 src, u8 dst
+        w.u8(it.slot);
+        w.u8((uint8_t)slot);
+        send(0x10D, w.b, nowMs);
+    } else {                                          // CMSG_SWAP_ITEM: u8 dstbag, u8 dstslot, u8 srcbag, u8 srcslot
+        w.u8(dstBag);
+        w.u8((uint8_t)slot);
+        w.u8(it.bag);
+        w.u8(it.slot);
+        send(0x10C, w.b, nowMs);
+    }
+    return true;
+}
+
 void GameSession::unequipItem(const InvItem& it, uint32_t nowMs) {
     if (freeBagSlots() == 0) { fail(inventoryResultText(50 /* INVENTORY_FULL */), nowMs); return; }
     Writer w;
@@ -636,7 +717,8 @@ bool GameSession::handleItems(uint16_t op, const Bytes& data, uint32_t nowMs) {
             }
             i.bonding = r.u32();
             i.description = r.cstr();
-            r.u32(); r.u32(); r.u32();      // page text, language, page material
+            i.pageText = r.u32();           // WoWVita: the book's first page
+            r.u32(); r.u32();               // language, page material
             i.startQuest = r.u32();
             i.lockId = r.u32();
             for (int k = 0; k < 5; ++k) r.u32();    // material, sheath, random property, block, item set

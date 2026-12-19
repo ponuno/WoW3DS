@@ -1,0 +1,26 @@
+{
+  "vanilla": {
+    "repository": "https://github.com/classicdb/database.git",
+    "branch": "classic",
+    "revision_prefix": "classicdb",
+    "commit": "5df7f7c28debfc8b5660e796505ef36c16b4a0bc",
+    "directory": "vanilla_source",
+    "license": "LICENSE.mdown",
+    "database": "wow3ds_vanilla",
+    "base_glob": "Full_DB/*.sql",
+    "updates_glob": "updates/*.sql",
+    "loot_column": "LootId"
+  },
+  "turtle": {
+    "repository": "https://github.com/tortoise-wow/tortoise-wow.git",
+    "branch": "main",
+    "revision_prefix": "tortoise-wow",
+    "commit": "48cb227f2cb698920dc2f60eeadd6546243eb75e",
+    "directory": "turtle_source",
+    "license": "LICENSE",
+    "database": "wow3ds_turtle",
+    "base_glob": "sql/base/tw_world_*.sql",
+    "updates_glob": "sql/database_updates/world/*.sql",
+    "loot_column": "loot_id"
+  }
+}

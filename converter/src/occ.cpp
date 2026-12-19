@@ -2418,7 +2418,7 @@ int buildHlod(int argc, char** argv) {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+int w3dOccMain(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--pvs") return buildPvs(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "--hlod") return buildHlod(argc, argv);
     if (argc < 8) {
@@ -2540,3 +2540,7 @@ int main(int argc, char** argv) {
     if (FILE* f = std::fopen((outDir + "/occ_report.txt").c_str(), "w")) { std::fputs(rep.c_str(), f); std::fclose(f); }
     return 0;
 }
+
+#ifndef W3D_OCC_NO_MAIN
+int main(int argc, char** argv) { return w3dOccMain(argc, argv); }
+#endif

@@ -1,4 +1,9 @@
-# WoW Forever (Classic 1.60.1, build 70532): world protocol as verified against a live server
+# WoW Forever (Classic 1.60.1): world protocol notes
+
+The archived real capture is build **70532**. Build **70888** is present in the installed client's
+`.build.info` (`Product=wowf`, build key `0597e74b01a3f779d849ffe9b3270196`); its live world capture is
+still pending. The current fork has no separate 70888 opcode table, so login uses the 70790+ mapping
+until a capture proves otherwise.
 
 Checked on 2026-11-03 with `w3dfprobe` against a self-hosted forever_docker server (packet log of 330 packets, 28 `SMSG_UPDATE_OBJECT`,
 all of them parse to the byte with `tools/forever/fupdate.py`).
@@ -12,7 +17,17 @@ all of them parse to the byte with `tools/forever/fupdate.py`).
    = HMAC-SHA512(session key, key u64 | our challenge | server challenge | seed)[0..24), u64 key, u32 realm, u32 key3), `SMSG_ENTER_ENCRYPTED_MODE`,
    ACK, `SMSG_RESUME_COMMS` -> `CMSG_QUEUED_MESSAGES_END` (u32 ms).
 5. The world arrives on the second connection: `SMSG_LOGIN_VERIFY_WORLD`, then `SMSG_UPDATE_OBJECT` (compressed), `SMSG_ON_MONSTER_MOVE`, ...
-   The server also sends `SMSG_TIME_SYNC_REQUEST` (0x600000; answer with `CMSG_TIME_SYNC_RESPONSE`, not done by the probe yet).
+   The probe answers `SMSG_TIME_SYNC_REQUEST` (0x600000) with `CMSG_TIME_SYNC_RESPONSE` (sequence index + connection ticks)
+   and feeds every `SMSG_UPDATE_OBJECT` through `fupdate` on both connections.
+
+## Character list
+
+`fcharacter.cpp` decodes the Classic 1.60 `EnumCharactersResult::CharacterInfo` layout from the Forever fork:
+packed GUID, realm address, list position, race/sex/class/spec, customization count, level, map/zone/position,
+guild data, four flag words, pet data, 19 visual item records, timestamps, tabard/professions, realm metadata,
+customizations, 6-bit name and surname lengths, three character-state bits, then the restriction/mail block.
+Region-wide entries reuse the same basic record and add 23 bytes. The old printable-run name guess is gone;
+a malformed list is rejected instead of being used for login.
 
 ## SMSG_UPDATE_OBJECT
 Header: u16 map, u32 block count, bit "unk" (1), bit "has destroy list" (+ u16 + u32 + GUIDs), u32 data size; then blocks.

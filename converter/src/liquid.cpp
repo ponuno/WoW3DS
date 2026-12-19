@@ -287,7 +287,7 @@ const LightDb& lightDb(const Options& o, const DataDir* data) {
         v.inner = light.f32(r, 5) / 36.0f;
         v.outer = light.f32(r, 6) / 36.0f;
         v.clear = light.u32(r, 7);
-        v.under = light.u32(r, 9);
+        v.under = light.u32(r, 8);   // WoWVita: 8 = clear weather under water (wowdev DB/Light; 9 is the storm's)
         if (dx == 0 && dy == 0 && v.outer <= 0) { v.x = v.y = 0; v.outer = 0; }   // the map's global light
         L.vols.push_back(v);
     }

@@ -52,7 +52,7 @@ void GameUi::reset() {
     selected_ = page_ = 0;
     selTapped_ = false;
     bindArmed_ = false;
-    useOnPick_ = false;
+    useOnPick_ = false; useOnSpell_ = 0;
     aim_ = lastHostile_ = 0;
     vendorMode_ = 0; vendorSel_ = -1; vendorPage_ = 0; vendorNpc_ = 0;
     trainerSel_ = -1;
@@ -62,6 +62,7 @@ void GameUi::reset() {
     chatChannel_ = chatScroll_ = 0;
     phrases_ = false;
     mapMode_ = 0; mapZoom_ = 1; mapPanned_ = false; mapPickMap_ = mapPickArea_ = 0; mapUnits_ = false; mapQuests_ = true;
+    mapSeen_ = 0xFFFFFFFFu;
     talentTree_ = 0; talentSel_ = -1; socialSel_ = -1;
     press_ = Press();
     drag_ = Drag();
@@ -76,6 +77,7 @@ void GameUi::reset() {
 }
 
 GameUi::Panel GameUi::panel(const w3n::GameSession& g) const {
+    if (g.book.open && !kb_.on) return Panel::Book;   // WoWVita: what is being read, over the rest until closed
     // 6.82: the death page is the Combat tab's content; the other tabs work as always (it used to cover the whole screen)
     if (tab_ == Tab::Combat && (g.life() != w3n::Life::Alive || g.resurrectOffer.active || g.spiritHealerConfirm)) return Panel::Death;
     if (kb_.on) return Panel::Keyboard;
@@ -109,8 +111,9 @@ void GameUi::setTab(Tab t) {
         chatScroll_ = 0;
         phrases_ = false;
         socialSel_ = -1;
+        moveOpen_ = false;
         bindArmed_ = false;   // 6.57g: a "Bind" begun in the bags must not stay over the next tab (its item's name on the crafting window)
-        useOnPick_ = false;
+        useOnPick_ = false; useOnSpell_ = 0;
         drag_ = Drag();
     }
     if (t == Tab::Gear) { tab_ = Tab::Bags; subBags_ = 1; }
@@ -131,6 +134,11 @@ void GameUi::deathTab(w3n::GameSession& g, const Input& in) {
 }
 
 void GameUi::autoTabs(w3n::GameSession& g, const Input& in) {
+    if (!g.wipeNpc) wipeAsked_ = 0;
+    else if (g.wipeNpc != wipeAsked_ && open_ != Panel::Confirm) {
+        wipeAsked_ = g.wipeNpc;   // WoWVita: the class trainer's talent reset waits for a yes (online)
+        confirm(std::string(tr("Reset all talents for ", "Сбросить таланты за ")) + w3n::moneyText(g.wipeCost) + "?", Act::TalentWipe, 0);
+    }
     const bool combat = g.inCombat();
     if (combat == wasInCombat_) return;
     wasInCombat_ = combat;
@@ -371,7 +379,7 @@ void GameUi::useItemFaced(w3n::GameSession& g, const w3n::InvItem& it, const Inp
         setTab(Tab::Bags);
         subBags_ = 0;
         useOnFrom_ = it;
-        useOnPick_ = true;
+        useOnPick_ = true; useOnSpell_ = 0;
         page_ = 0;
         dirty_ = true;
         return;
@@ -526,6 +534,7 @@ void GameUi::cancelAction(w3n::GameSession& g, const Input& in) {
     if (p == Panel::Mail) { if (mailView_) mailView_ = 0; else g.closeMail(); return; }
     if (p == Panel::Auction) { g.closeAuction(); return; }
     if (p == Panel::Gossip) { g.closeGossip(); return; }
+    if (p == Panel::Book) { g.closeBook(); return; }   // WoWVita
     if (g.cast.active) { g.cancelCast(in.nowMs); return; }
     if (g.attackWanted()) { g.stopAttack(in.nowMs); return; }
     if (g.target()) g.setTarget(0, in.nowMs);
@@ -809,6 +818,12 @@ GameUi::Output GameUi::updateInner(w3n::GameSession& g, const Input& in, bool wa
     if (in.cfg) { ui::setLanguage(in.cfg->lang); bigText_ = in.cfg->bigText; }
     barsView_ = in.bars;
     craftTick(g, in);   // 6.38: Create All
+    if (const uint32_t isp = g.takeItemPick()) {   // a spell that goes on an item (Disenchant, Pick Lock): which one?
+        const std::vector<w3n::InvItem> ts = g.spellItemTargets(isp);
+        if (ts.empty()) refuse(g, tr("No item to use this on.", "Не на что применить."), in.nowMs);
+        else if (ts.size() == 1) g.castSpellOnItem(isp, ts[0].guid, in.nowMs);
+        else { setTab(Tab::Bags); subBags_ = 0; useOnSpell_ = isp; useOnPick_ = true; page_ = 0; dirty_ = true; }
+    }
     if (!gamePage_) {   // the debug page (console): the top-right corner comes back
         if (in.touched && in.touchY < 16 && in.touchX >= 260) { gamePage_ = true; dirty_ = true; }
         return out;
@@ -876,7 +891,16 @@ GameUi::Output GameUi::updateInner(w3n::GameSession& g, const Input& in, bool wa
         if (life == w3n::Life::Dead) out.blockJump = true;
         dirty_ = true;
     }
-    if (p->cancel) { cancelAction(g, in); dirty_ = true; }
+    if (p->cancel) {
+        // WoWVita: a window with a Back button goes back (as tapping it) - only with nothing else to cancel first
+        const Button* back = nullptr;
+        if (!drag_.active && !bindArmed_ && !place_.on && !card_ && !kb_.on)
+            for (const Button& b : buttons_)
+                if (b.back && hit(b.cx(), b.cy()) == &b) { back = &b; break; }
+        if (back) { const Act a = back->act; const int arg = back->arg; doAction(g, in, a, arg, out); }
+        else cancelAction(g, in);
+        dirty_ = true;
+    }
     if (p->interact) { interactAction(g, in, out); dirty_ = true; }
     if (p->context) { open_ = open_ == Panel::Context ? Panel::Tabs : Panel::Context; dirty_ = true; }
     if (p->chat) openChat(g, in, out);
@@ -962,12 +986,20 @@ void GameUi::doAction(w3n::GameSession& g, const Input& in, Act act, int arg, Ou
     const uint32_t now = in.nowMs;
     dirty_ = true;
     switch (act) {
-        case Act::Tab: setTab((Tab)arg); break;
+        case Act::Tab:   // a tab pressed over an NPC window: the window closes and the tab opens (it only changed the tab underneath before)
+            for (int i = 0; i < 3; ++i) {
+                const Panel pp = panel(g);
+                if (pp != Panel::Gossip && pp != Panel::Vendor && pp != Panel::Trainer && pp != Panel::Quest && pp != Panel::Bank &&
+                    pp != Panel::Taxi && pp != Panel::Mail && pp != Panel::Auction && pp != Panel::Stable) break;
+                cancelAction(g, in);
+            }
+            setTab((Tab)arg);
+            break;
         case Act::Pin: pinned_ = !pinned_; hint(pinned_ ? tr("Tab pinned: no automatic switching", "Вкладка закреплена: без автопереключения")
                                                      : tr("Tabs switch with combat again", "Вкладки снова переключаются по бою"), now); break;
         case Act::SubView:
             bindArmed_ = false;
-            useOnPick_ = false;
+            useOnPick_ = false; useOnSpell_ = 0;
             if (tab_ == Tab::Bags && arg == 10) cycleBagFilter(g);   // 6.95: the bag chip
             else if (tab_ == Tab::Bags) { subBags_ = arg; selected_ = page_ = 0; }
             else if (tab_ == Tab::Spells) { subSpells_ = arg; page_ = 0; talentSel_ = -1; skillSel_ = 0; craftPick_ = false; }
@@ -1181,10 +1213,34 @@ void GameUi::doAction(w3n::GameSession& g, const Input& in, Act act, int arg, Ou
             logView_ = 0;
             break;
         }
+        case Act::MoveItem: moveOpen_ = !moveOpen_; break;
+        case Act::MoveTo: {
+            std::vector<w3n::InvItem> items = listed(g);
+            if (selected_ >= 0 && selected_ < (int)items.size()) g.moveItemToBag(items[selected_], (uint8_t)arg, now);
+            moveOpen_ = false;
+            break;
+        }
+        case Act::ReadItem: {   // WoWVita
+            std::vector<w3n::InvItem> items = listed(g);
+            if (selected_ >= 0 && selected_ < (int)items.size()) g.readItem(items[selected_], now);
+            break;
+        }
+        case Act::BookNext: {
+            if (arg) bookLine_ += arg;   // (more of this page)
+            else { g.bookNext(now); bookLine_ = 0; }
+            break;
+        }
+        case Act::BookPrev: {
+            if (arg) bookLine_ = std::max(0, bookLine_ - arg);
+            else { g.bookPrev(); bookLine_ = 0; }
+            break;
+        }
+        case Act::BookClose: g.closeBook(); break;
         case Act::SelectItem:   // a second tap on the selected item shows its tooltip (stage 5.15)
             if (arg == selected_ && selTapped_) doAction(g, in, Act::ItemInfo, 0, out);
             selected_ = arg;
             selTapped_ = true;
+            moveOpen_ = false;
             break;
         case Act::PagePrev:
             if (panel(g) == Panel::Vendor) vendorPage_ = std::max(0, vendorPage_ - 1);
@@ -1307,10 +1363,13 @@ void GameUi::doAction(w3n::GameSession& g, const Input& in, Act act, int arg, Ou
                 case 51: in.cfg->camSpeed = std::min(4.5f, in.cfg->camSpeed + 0.3f); break;
                 case 60: in.cfg->questTracker = true; break;
                 case 61: in.cfg->questTracker = false; break;
+                case 62: in.cfg->questTracker = !in.cfg->questTracker; break;
+                case 254: in.cfg->minimap = !in.cfg->minimap; break;   // WoWVita
                 case 190: in.cfg->groundCast = 0; break;
                 case 191: in.cfg->groundCast = 1; break;
                 case 180: in.cfg->showStats = true; break;
                 case 181: in.cfg->showStats = false; break;
+                case 182: in.cfg->showStats = !in.cfg->showStats; break;
                 case 200: in.cfg->perfLog = true; break;
                 case 201: in.cfg->perfLog = false; break;
                 case 202: in.cfg->perfLog = !in.cfg->perfLog; break;
@@ -1364,12 +1423,15 @@ void GameUi::doAction(w3n::GameSession& g, const Input& in, Act act, int arg, Ou
         }
         // 7.16: the item chosen for a use-on-item spell (a lure on the fishing pole, a weapon oil on a weapon)
         case Act::UseOnItem: {
-            std::vector<w3n::InvItem> targets = g.itemOnItemTargets(useOnFrom_);
-            if (arg >= 0 && arg < (int)targets.size()) g.useItemOnItem(useOnFrom_, targets[arg].guid, now);
-            useOnPick_ = false;
+            std::vector<w3n::InvItem> targets = useOnSpell_ ? g.spellItemTargets(useOnSpell_) : g.itemOnItemTargets(useOnFrom_);
+            if (arg >= 0 && arg < (int)targets.size()) {
+                if (useOnSpell_) g.castSpellOnItem(useOnSpell_, targets[arg].guid, now);
+                else g.useItemOnItem(useOnFrom_, targets[arg].guid, now);
+            }
+            useOnPick_ = false; useOnSpell_ = 0;
             break;
         }
-        case Act::UseOnBack: useOnPick_ = false; break;
+        case Act::UseOnBack: useOnPick_ = false; useOnSpell_ = 0; break;
         // ---- chat (UI stage 3)
         case Act::ChatChannel: {
             chatChannel_ = arg;
@@ -1454,6 +1516,19 @@ void GameUi::doAction(w3n::GameSession& g, const Input& in, Act act, int arg, Ou
         case Act::TalentLearn: if (talentSel_ > 0) g.learnTalent((uint32_t)talentSel_, now); break;
         // ---- social (UI stage 6)
         case Act::SocialPick: socialSel_ = arg; break;
+        case Act::CompanionCmd: {
+            if (g.offline() && socialSel_ >= 0 && socialSel_ < (int)g.party.members.size()) {
+                const std::string name = g.party.members[(size_t)socialSel_].name;
+                const char* sub[5] = {"stats", "gear", "bag", "auto", "role"};
+                if (arg < 0 || arg > 4) break;
+                std::string line = std::string("/p ") + sub[arg] + " " + name;
+                if (arg == 3) line += " toggle";
+                if (arg == 4) line += " next";
+                g.sendTyped(line, now);
+                hint(tr("Companion: reply in the Chat tab", "Спутник: ответ во вкладке Чат"), now);
+            }
+            break;
+        }
         case Act::FriendAdd: case Act::IgnoreAdd: case Act::GroupInvite: {
             const char* h = act == Act::FriendAdd ? tr("Friend's name", "Имя друга") : act == Act::IgnoreAdd ? tr("Name to ignore", "Кого игнорировать")
                                                                                      : tr("Invite whom?", "Кого пригласить?");
@@ -1586,7 +1661,9 @@ void GameUi::doAction(w3n::GameSession& g, const Input& in, Act act, int arg, Ou
             }
             break;
         }
+        case Act::TalentWipe: g.acceptTalentWipe(now); break;
         case Act::StablePick: stableSel_ = arg; break;
+        case Act::CraftChips: craftChipOff_ = std::max(0, arg); break;
         case Act::CraftSkill: craftSkill_ = (uint32_t)arg; craftSel_ = 0; craftPick_ = false; craftLeft_ = 0; page_ = 0; break;
         case Act::CraftPick:
             if (arg == 0) { craftPick_ = false; page_ = 0; }

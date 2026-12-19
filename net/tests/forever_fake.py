@@ -229,6 +229,11 @@ def instance_conn(s):
     check(op == 0x46000B and len(d) == 4, 'QUEUED_MESSAGES_END %06x' % op)
     w.send(0x47002F, struct.pack('<i4fI', 0, -8949.95, -132.49, 83.53, 0.0, 0))   # LOGIN_VERIFY_WORLD arrives here
     state['entered'] = True
+    w.send(0x600000, struct.pack('<I', 0x12345678))
+    op, d = w.recv()
+    check(op == 0x42005C and len(d) == 8 and struct.unpack('<I', d[:4])[0] == 0x12345678,
+          'instance TIME_SYNC_RESPONSE %06x %r' % (op, d))
+    w.send(0x5E0000, values_update())
     try:
         while True: w.recv()
     except Exception: pass
@@ -237,6 +242,43 @@ NEW_GUID = bytes([0x2A, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x04, 0x0A])   # 
 def pack_guid(g):
     mask = sum(1 << i for i, b in enumerate(g) if b)
     return struct.pack('<H', mask) + bytes(b for b in g if b)
+def pack_bits(fields):
+    bits = ''.join(format(value, '0%db' % width) for value, width in fields)
+    bits += '0' * ((-len(bits)) % 8)
+    return int(bits or '0', 2).to_bytes(len(bits) // 8, 'big')
+def character_info(name, guid, surname='', level=12, race=1, cls=1, sex=0):
+    # EnumCharactersResult::CharacterInfoBasic + CharacterRestrictionAndMailData, written independently
+    # from the TrinityCore Forever serializers in CharacterPackets.cpp.
+    b = bytearray()
+    b += pack_guid(guid)
+    b += struct.pack('<IHBBBhIBii', 0x01010002, 0, race, sex, cls, 0, 2, level, 0, 12)
+    b += struct.pack('<fff', -8949.95, -132.49, 83.53)
+    b += struct.pack('<Q', 0)                       # GuildClubMemberID
+    b += pack_guid(bytes(16))                      # empty GuildGUID
+    b += struct.pack('<IIIIB', 0, 0, 0, 0, 0)     # Flags..Flags4, CantLoginReason
+    b += struct.pack('<III', 0, 0, 0)              # pet display / level / family
+    visual = struct.pack('<IIBBIIiB', 0, 0, 0, 0, 0, 0, -1, 0)
+    b += visual * 19
+    b += struct.pack('<iqqi', 49, 0, 0, 70532)     # SaveVersion, CreateTime, LastActiveTime, LastLoginVersion
+    b += struct.pack('<iiiii', -1, -1, -1, -1, -1)
+    b += struct.pack('<II', 0, 0)                  # professions
+    b += struct.pack('<iIII', 0, 0, 0, 1)          # season, override screen, queue, superdistrict
+    b += struct.pack('<IIII', 1, 2, 3, 4)          # two customization choices
+    b += pack_bits([(len(name), 6), (len(surname), 6), (1, 1), (1, 1), (0, 1)])
+    b += name.encode() + surname.encode()
+    senders = [b'Alice', b'Bob']
+    b += pack_bits([(0, 1), (0, 1)])
+    b += struct.pack('<IIII', 0, len(senders), len(senders), 4)
+    b += bytes([0, 1])
+    b += pack_bits([(len(s), 6) for s in senders])
+    b += b''.join(senders)
+    return bytes(b)
+def enum_result(characters):
+    header = pack_bits([(1, 1)] + [(0, 1)] * 9)
+    return header + struct.pack('<IIiIIII', len(characters), 0, 60, 0, 0, 0, 0) + b''.join(characters)
+def values_update():
+    block = b'\x00' + pack_guid(NEW_GUID) + struct.pack('<II', 4, 1234)
+    return struct.pack('<HI', 0, 1) + b'\x00' + struct.pack('<I', len(block)) + block
 def create_and_enter(w):
     op, d = w.recv()
     check(op == 0x440070, 'CMSG_CREATE_CHARACTER after an empty list (%06x)' % op)
@@ -254,7 +296,7 @@ def create_and_enter(w):
     w.send(0x4701AC, struct.pack('<I', 24) + pack_guid(NEW_GUID))
     op, d = w.recv()
     check(op == 0x440014, 'ENUM_CHARACTERS again after the creation (%06x)' % op)
-    w.send(0x470018, bytes([0b10000000, 0b00000000]) + struct.pack('<IIiIIII', 0, 0, 60, 0, 0, 0, 0))
+    w.send(0x470018, enum_result([character_info('Probe', NEW_GUID, level=1)]))
     op, d = w.recv()
     check(op == 0x440016, 'CMSG_PLAYER_LOGIN after the creation (%06x)' % op)
     check(d[:len(pack_guid(NEW_GUID))] == pack_guid(NEW_GUID), 'PLAYER_LOGIN carries the new GUID')
@@ -304,13 +346,17 @@ def world_conn(s):
     w.send(0x470001, struct.pack('<I', 0) + b'\x00')   # AUTH_RESPONSE OK, no success / wait info
     op, d = w.recv()
     check(op == 0x440014, 'ENUM_CHARACTERS after AUTH_RESPONSE (%06x)' % op)
-    # ENUM_CHARACTERS_RESULT in the retail layout: 10 bits, 7 counts, then one character (a made-up body with the name in it)
+    # Exact Classic 1.60 CharacterInfo list, followed by time sync and a values-only UPDATE_OBJECT.
     if MODE == 'create':
-        w.send(0x470018, bytes([0b10000000, 0b00000000]) + struct.pack('<IIiIIII', 0, 0, 60, 0, 0, 0, 0))
+        w.send(0x470018, enum_result([]))
         create_and_enter(w)
         return
-    body = bytes([0b10000000, 0b00000000]) + struct.pack('<IIiIIII', 1, 0, 60, 0, 0, 0, 0) + b'\x00' * 18 + b'Testchar' + b'\x00' * 40
-    w.send(0x470018, body)
+    w.send(0x470018, enum_result([character_info('Testchar', NEW_GUID)]))
+    w.send(0x600000, struct.pack('<I', 0x87654321))
+    op, d = w.recv()
+    check(op == 0x42005C and len(d) == 8 and struct.unpack('<I', d[:4])[0] == 0x87654321,
+          'TIME_SYNC_RESPONSE %06x %r' % (op, d))
+    w.send(0x5E0000, values_update())
     w.send(0x470124, b'Europe/Berlin\0' * 100, compress=True)    # SET_TIME_ZONE_INFORMATION, compressed (> 1 KB)
     w.send(0x4701B6, b'\x11' * 1500 + b'Europe/Berlin\0' * 50, compress=True)   # a second one: the stream goes on
     deadline = time.time() + 30

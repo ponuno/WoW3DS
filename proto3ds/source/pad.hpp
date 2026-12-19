@@ -38,6 +38,7 @@ struct PadConfig {
     bool invertY = false;
     float camSpeed = 1.8f;            // radians per second at full C-Stick
     bool questTracker = true;         // stage 5.14: the followed quests' objectives on the top screen (6.63: on)
+    bool minimap = true;              // WoWVita: the minimap at the top right (pad.txt 'minimap')
     // UI stages 3/6 (the Settings tab)
     int lang = 0;                     // interface language: 0 English, 1 Russian, 2 Spanish, 3 German, 4 French
     int drawDist = 1;                 // index into the draw distances (main.cpp kDrawDists)
@@ -131,7 +132,8 @@ public:
     // camYaw: the camera's yaw; inCombat switches New 3DS face movement to strafing.
     PadOut update(const PadInput& in, const PadConfig& cfg, bool inCombat, float camYaw, float dt);
     int toggledSet() const { return toggled_; }
-    void reset() { toggled_ = 0; lastMode_ = PadOut::None; selectCombo_ = false; xHeldMs_ = 0; xMenu_ = false; }
+    void reset() { toggled_ = 0; lastMode_ = PadOut::None; selectCombo_ = false; xHeldMs_ = 0; xMenu_ = false;
+                   yRunMs_ = 0; yRunDone_ = false; selectRunMs_ = 0; selectRunDone_ = false; autoRun_ = false; }
 
 private:
     PadOut new3ds(const PadInput& in, const PadConfig& cfg, bool inCombat, float camYaw, float dt);
@@ -142,6 +144,10 @@ private:
     bool yDown_ = false;              // Old 3DS: Y was held last frame (a real tap, not a stale key-up after a pause)
     uint32_t xHeldMs_ = 0;            // Old 3DS: how long X has been held (tap = next set, hold = target menu)
     bool xMenu_ = false;              // ... this hold opened the menu, so the release does not change the set
+    // 3DS adaptation of WoWVita's auto run: New 3DS holds Y (interact) alone > 1 s, Old 3DS holds SELECT alone > 1 s
+    // (Y is the camera on that scheme); any stick / turn input ends it.
+    uint32_t yRunMs_ = 0, selectRunMs_ = 0;
+    bool yRunDone_ = false, selectRunDone_ = false, autoRun_ = false;
     bool selectCombo_ = false;        // SELECT was used with the D-pad while held (no free camera on release)
     void selectKeys(const PadInput& in, PadOut& o);
     PadOut::Mode lastMode_ = PadOut::None;

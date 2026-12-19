@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 
 #include <algorithm>
 
@@ -423,16 +424,53 @@ void GameUi::drawSpellInfo(w3n::GameSession& g, const Input& in) {
     std::string rk = g.spellNames.rank(s);
     if (!rk.empty()) list_.text(52, kTop + 30, rk, kGrey, true, Font::Normal);
     int y = kTop + 50;
+    // WoWVita: a trainer lists the spell that teaches (no text, no cast time of its own): the facts come from the spell it
+    // teaches, which has the same name and rank
+    uint32_t facts = s;
+    if (g.spellDesc.text(s).empty())
+        for (uint32_t o : g.spellNames.sameNamed(s))
+            if (!g.spellDesc.text(o).empty()) { facts = o; break; }
+    {   // WoWVita: the tooltip's facts - mana cost, cast time, range, cooldown (spells.txt @cost / @cast / @range / @cd)
+        std::string l1, l2;
+        char f[48];
+        if (const w3n::SpellNames::Cost* c = g.spellNames.cost(facts)) {   // "25 Mana" first, as the original's tooltip
+            static const char* kPw[5] = {"Mana", "Rage", "Focus", "Energy", "Happiness"};
+            uint32_t amt = c->amount;   // (ManaCostPerlevel: 0 for nearly every 1.12 spell - left out)
+            if (c->power == 1) amt /= 10;
+            snprintf(f, sizeof f, "%u %s", (unsigned)amt, kPw[c->power]);
+            l1 = f;
+        }
+        if (!g.spellNames.passive(facts)) {
+            const uint32_t ms = g.spellNames.castMs(facts);
+            if (ms) { snprintf(f, sizeof f, tr("%.1f sec cast", "Применение: %.1f с"), ms / 1000.0); l1 += (l1.empty() ? "" : "   ") + std::string(f); }
+            else if (g.spellNames.cooldownCount() || g.spellNames.castMsCount()) l1 += (l1.empty() ? "" : "   ") + std::string(tr("Instant", "Мгновенно"));
+        } else {
+            l1 += (l1.empty() ? "" : "   ") + std::string(tr("Passive", "Пассивное"));
+        }
+        if (const w3n::SpellNames::Range* r = g.spellNames.range(facts))
+            if (r->max > 5.5f) { snprintf(f, sizeof f, tr("%.0f yd range", "Дальность: %.0f м"), r->max); l1 += (l1.empty() ? "" : "   ") + std::string(f); }
+        if (const w3n::SpellNames::Cooldown* c = g.spellNames.cooldown(facts)) {
+            const uint32_t ms = std::max(c->rec, c->catRec);
+            if (ms >= 1500) {
+                if (ms >= 60000) snprintf(f, sizeof f, tr("%u min cooldown", "Восстановление: %u мин"), (unsigned)(ms / 60000));
+                else snprintf(f, sizeof f, tr("%u sec cooldown", "Восстановление: %u с"), (unsigned)(ms / 1000));
+                l2 = f;
+            }
+        }
+        if (!l1.empty()) { list_.text(12, y, l1, kText, false, Font::Small); y += HudList::lineHeight(Font::Small); }
+        if (!l2.empty()) { list_.text(12, y, l2, kText, false, Font::Small); y += HudList::lineHeight(Font::Small); }
+        if (!l1.empty() || !l2.empty()) y += 2;
+    }
     {   // 6.20: what the spell does (spelldesc.bin), as the original's tooltip says it
-        const std::string d = g.spellDesc.text(s);
+        const std::string d = g.spellDesc.text(facts);
         if (!d.empty()) {
             int lines = 0;
             for (const std::string& l : HudList::wrap(d, kTouchW - 28, Font::Small)) {
-                if (++lines > 7) break;
-                list_.text(12, y, l, kText, false, Font::Small);
+                if (++lines > 5) break;
+                list_.text(12, y, l, kGold, false, Font::Small);
                 y += HudList::lineHeight(Font::Small);
             }
-            y += 6;
+            y += 4;
         }
     }
     uint32_t cd = g.cooldownLeftMs(s, in.nowMs);
@@ -583,6 +621,67 @@ void GameUi::drawQuest(w3n::GameSession& g) {
 }
 
 // ------------------------------------------------------------------ bank: the bank's items or the bags', a grid
+// ------------------------------------------------------------------ WoWVita: reading a book, a letter, a plaque
+void GameUi::drawBook(w3n::GameSession& g, const Input& in) {
+    if (g.book.page != bookPage_) { bookPage_ = g.book.page; bookLine_ = 0; }
+    uint32_t next = 0;
+    const std::string* text = g.pageText(g.book.page, &next, in.nowMs);
+    window(4, kTop + 2, kTouchW - 8, kContentH - 4, true);
+    const int x0 = 12, y0 = kTop + 8, lineH = 12, maxW = kTouchW - 24;
+    const int rows = (kContentH - 44) / lineH;
+    if (!text) {
+        list_.textCentered(kTouchW / 2, kTop + 60, tr("Loading...", "Загрузка..."), kGrey, true, Font::Normal);
+    } else {
+        // the server's codes: $B a line break, $N our name; some books are HTML (<P>, <BR/>): tags out, breaks kept
+        std::string t;
+        for (size_t i = 0; i < text->size(); ++i) {
+            const char c = (*text)[i];
+            if (c == '$' && i + 1 < text->size()) {
+                const char k = (char)toupper((unsigned char)(*text)[i + 1]);
+                if (k == 'B') { t += '\n'; ++i; continue; }
+                if (k == 'N') { t += in.selfName ? in.selfName : ""; ++i; continue; }
+            }
+            if (c == '<') {
+                const size_t e = text->find('>', i);
+                if (e != std::string::npos) {
+                    std::string tag = text->substr(i + 1, e - i - 1);
+                    for (char& ch : tag) ch = (char)toupper((unsigned char)ch);
+                    if (tag.rfind("BR", 0) == 0 || tag == "/P" || tag.rfind("/H", 0) == 0) t += '\n';
+                    i = e;
+                    continue;
+                }
+            }
+            if (c == '\r') continue;
+            t += c;
+        }
+        std::vector<std::string> lines;
+        size_t s0 = 0;
+        while (s0 <= t.size()) {
+            const size_t e = t.find('\n', s0);
+            const std::string para = t.substr(s0, e == std::string::npos ? std::string::npos : e - s0);
+            if (para.empty()) lines.push_back("");
+            else for (const std::string& l : HudList::wrap(para, maxW, Font::Small)) lines.push_back(l);
+            if (e == std::string::npos) break;
+            s0 = e + 1;
+        }
+        if (bookLine_ > std::max(0, (int)lines.size() - rows)) bookLine_ = std::max(0, (int)lines.size() - rows);
+        for (int i = 0; i < rows && bookLine_ + i < (int)lines.size(); ++i)
+            list_.text(x0, y0 + i * lineH, lines[bookLine_ + i], kText, false, Font::Small);
+        const bool moreBelow = bookLine_ + rows < (int)lines.size();
+        // Previous / Next: through this page's lines first, then the pages
+        const int by = kTop + kContentH - 30;
+        const bool canBack = bookLine_ > 0 || !g.book.back.empty();
+        const bool canOn = moreBelow || next != 0;
+        btn(10, by, 80, 24, tr("< Back", "< Назад"), Act::BookPrev, bookLine_ > 0 ? rows - 1 : 0,
+            canBack ? Style::Normal : Style::Disabled, Font::Small);
+        btn(kTouchW / 2 - 40, by, 80, 24, tr("Close", "Закрыть"), Act::BookClose, 0, Style::Normal, Font::Small);
+        btn(kTouchW - 90, by, 80, 24, tr("Next >", "Далее >"), Act::BookNext, moreBelow ? rows - 1 : 0,
+            canOn ? Style::Primary : Style::Disabled, Font::Small);
+        return;
+    }
+    btn(kTouchW / 2 - 40, kTop + kContentH - 30, 80, 24, tr("Close", "Закрыть"), Act::BookClose, 0, Style::Normal, Font::Small);
+}
+
 void GameUi::drawBank(w3n::GameSession& g, const Input& in) {
     (void)in;
     btn(2, kTop + 2, 70, 19, tr("Bank", "Банк"), Act::BankMode, 0, bankMode_ == 0 ? Style::ToggleOn : Style::Toggle, Font::Small);

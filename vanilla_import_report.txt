@@ -1,0 +1,192 @@
+WoW3DS world-data import report: Vanilla 1.12.1 (classicdb / CMaNGOS)
+=====================================================================
+generated: 2026-11-17
+profile: vanilla
+source repository: https://github.com/classicdb/database.git
+source branch: classic (documentation only)
+pinned commit: 5df7f7c28debfc8b5660e796505ef36c16b4a0bc
+working copy: vanilla_source/
+license kept in source: vanilla_source/LICENSE.mdown
+database schema: wow3ds_vanilla
+
+1. Acquisition and import
+-----------------------
+Fetch (checks out the exact commit, not the branch head):
+  python tools/offline_data/fetch_sources.py
+Import into an isolated schema and write dumps/counts:
+  python tools/offline_data/import_sql_profiles.py --client <mariadb> --host 127.0.0.1 --port 3307
+base dump(s): 1
+  ClassicDB_1_7_z2684.sql
+world updates applied: 19 (1451_fire_effiy.sql .. 1472_wickman_festival.sql)
+engine: MariaDB 10.6.22
+world tables in schema: 121
+personal data: reserved_name (player-chosen names) dropped after import; never dumped
+not imported: accounts, auth, characters, or any per-user data
+
+2. World row counts after all updates
+------------------------------------
+  creature_template               9114
+  creature                       63120
+  creature_loot_template        234215
+  item_template                  14879
+  creature_questrelation          3821
+  quest_template                  4243
+  reference loot rows            29164  (mincountOrRef < 0, skipped)
+  non-reference loot rows       205051
+  templates with loot             4399
+
+3. Exporter table and column mapping
+------------------------------------
+The exporter matches columns by name through the adapter aliases. The right column
+shows the alias actually found in this source schema.
+
+  [creature_template] source columns: 74
+    entry                    Entry
+    name                     Name
+    subname                  SubName
+    display                  ModelId1
+    min_level                MinLevel
+    max_level                MaxLevel
+    health_min               MinLevelHealth
+    health_max               MaxLevelHealth
+    mana_min                 MinLevelMana
+    damage_min               MinMeleeDmg
+    damage_max               MaxMeleeDmg
+    attack_time              MeleeBaseAttackTime
+    faction                  FactionAlliance
+    rank                     Rank
+    creature_type            CreatureType
+    npc_flags                NpcFlags
+    scale                    Scale
+    speed_run                SpeedRun
+    detection_range          MISSING -> exporter default
+    loot_id                  LootId
+    armor                    Armor
+
+  [creature] source columns: 16
+    guid                     available, not serialized
+    id                       id
+    map                      map
+    position_x               position_x
+    position_y               position_y
+    position_z               position_z
+    orientation              orientation
+    respawn                  spawntimesecs
+
+  [creature_loot_template] source columns: 7
+    entry                    entry
+    item                     item
+    chance                   ChanceOrQuestChance
+    min_count_or_ref         mincountOrRef
+    max_count                maxcount
+    group                    available, not serialized
+    condition                available, not serialized
+
+  [item_template] source columns: 128
+    entry                    entry
+    name                     name
+    description              description
+    display                  displayid
+    quality                  Quality
+    inventory_type           InventoryType
+    item_level               ItemLevel
+    required_level           RequiredLevel
+    stackable                stackable
+    buy_price                BuyPrice
+    sell_price               SellPrice
+    armor                    armor
+    delay                    delay
+    damage_min               dmg_min1
+    damage_max               dmg_max1
+    class                    class
+    subclass                 subclass
+    allowable_class          AllowableClass
+    required_skill           RequiredSkill
+    required_skill_rank      RequiredSkillRank
+    max_count                maxcount
+    bonding                  bonding
+    block                    block
+    stat_type                stat_type1
+    stat_value               stat_value1
+
+  [creature_questrelation] source columns: 2
+    id                       id
+    quest                    quest
+
+  [quest_template] source columns: 125
+    entry                    entry
+    title                    Title
+    details                  Details
+    completion               EndText
+    level                    QuestLevel
+    req_creature_1           ReqCreatureOrGOId1
+    req_item_1               ReqItemId1
+    req_count_1              ReqCreatureOrGOCount1
+    objective_text_1         ObjectiveText1
+    xp                       MISSING -> exporter default
+    money                    RewOrReqMoney
+    reward_item              RewItemId1
+    reward_count             RewItemCount1
+    reward_choice_item       available, not serialized
+
+4. Missing and incompatible data
+--------------------------------
+Logical exporter fields with no source column (defaults are used, no values invented):
+  creature_template: detection_range
+  quest_template: xp
+
+Integrity checks against the merged schema:
+  loot rows pointing to a missing non-reference item: 0
+  spawns pointing to a missing creature template:      0
+  quest relations pointing to a missing quest:         0
+  creature templates whose loot table is absent:       0
+  loot tables containing only reference rows:          6
+
+Known incompatible or not-yet-exported data (reported, never substituted):
+  - creature_template has FactionAlliance and FactionHorde; W3DO stores one faction id,
+    so the exporter reads FactionAlliance. Horde-side faction data is not represented.
+    creature_template has no DetectionRange column; aggro radius uses the exporter
+    default (12.0) because the source has no value.
+  - spawn respawn uses spawntimesecs; spawndist, currentwaypoint, curhealth, curmana and
+    spawn equipment_id are not serialized.
+  - 29164 reference-loot rows are skipped; reference tables are not
+    expanded into concrete items yet, so those drop chances are incomplete.
+  - loot groupid and condition_id are not serialized (group rolls and conditions are lost).
+  - creature equipment templates, per-spawn health/mana and movement data are not serialized.
+  - creature spells/abilities are not imported; SPEL remains the documented fixed subset.
+  - quests: only objective 1 is imported, only the first creature_questrelation giver is
+    used, creature_involvedrelation (turn-in) is not imported, and objectives 2-4 are ignored.
+  - quest XP has no source column; xp is written as 0 rather than guessed.
+  - completion text uses EndText; money uses RewOrReqMoney (negative required money is
+    clamped to 0); the W3DO format stores 3 fixed rewards, choice rewards are not used.
+  - only six world tables feed the exporter; the remaining world tables are imported and
+    dumped but not consumed yet.
+
+5. Runtime limits and test pack
+-------------------------------
+3DS loader caps: creatures 4096, spawns 16384, loot tables 4096, items 8192, quests 2048.
+A whole-world pack exceeds these caps, so the exporter scopes templates, loot, items and
+quests to the requested --tiles rectangle. Full dumps remain available for later zoning.
+Runtime entity pool: 56 entities = player + 4 companions + 51 creatures. Only the first 51
+spawns in file order are instantiated; the rest stay loaded but do not appear. Spawns are
+not proximity-sorted yet, so a dense tile pack is thinned out rather than shown completely.
+
+test pack: vanilla_elwynn3.w3do
+  region: tiles 32.0 48.0 33.0 49.0: 288 spawns, 33 templates, 108 loot rows, 73 items, 23 quests; exported 17 quests with objective 1
+  counts: creatures=33, spawns=288, items=73, spells=15, bots=4, quests=17
+  errors: 0; warnings: 0
+  reference loot rows skipped: 16
+
+6. Reproduce
+------------
+  python tools/offline_data/fetch_sources.py
+  python tools/offline_data/import_sql_profiles.py --client <mariadb> --host 127.0.0.1 --port 3307
+  python tools/offline_data/export_offline_data.py --sql vanilla_source/export \
+      --out build/offline/vanilla_elwynn3.w3do --profile vanilla --map 0 --tiles 32 48 33 49 \
+      --revision "classicdb@5df7f7c28debfc8b5660e796505ef36c16b4a0bc"
+  python tools/offline_data/build_import_reports.py
+
+7. Licensing
+------------
+The upstream license remains in vanilla_source/LICENSE.mdown and is not modified.
+This stage stores server-side world data only; no client game assets are redistributed.

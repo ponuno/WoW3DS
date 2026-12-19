@@ -5,6 +5,7 @@
 // cast bar, the controller bars in the bottom corners and the experience bar along the bottom edge (rested part,
 // 20 segments). No chat frame (stage 5.11): chat and the combat log are on the touch screen; so are the bags and menus.
 #pragma once
+#include <string>
 #include "game.hpp"
 #include "hud.hpp"
 
@@ -63,6 +64,15 @@ struct HudInput {
     const char* zoneBig = nullptr;        // stage 5.45: the zone banner (ZoneBanner): the zone / subzone name, the subzone under it
     const char* zoneSmall = nullptr;
     int zoneAlpha = 0;                    // 0..255
+    // WoWVita minimap (top right): on / off, our map, zone (AreaTable top parent; 0 = unknown), facing, the zone's name
+    bool minimap = true;
+    uint32_t mapId = 0, zone = 0;
+    float selfYaw = 0;
+    std::string zoneName;
+    // WoWVita durability figure: per-part percentages (255 = none) and the worn gear's total; shown only while something alerts
+    bool durOffWeapon = false;
+    uint8_t durParts[11] = {255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255};
+    uint32_t durabilityPct = 100;
     std::vector<HudCooldown> cooldowns;   // UI stage 12: running cooldowns of the actions not on the shown crossbars
 };
 

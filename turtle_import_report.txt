@@ -1,0 +1,188 @@
+WoW3DS world-data import report: Turtle WoW 1.18.1 (tortoise-wow)
+=================================================================
+generated: 2026-11-17
+profile: turtle
+source repository: https://github.com/tortoise-wow/tortoise-wow.git
+source branch: main (documentation only)
+pinned commit: 48cb227f2cb698920dc2f60eeadd6546243eb75e
+working copy: turtle_source/
+license kept in source: turtle_source/LICENSE
+database schema: wow3ds_turtle
+
+1. Acquisition and import
+-----------------------
+Fetch (checks out the exact commit, not the branch head):
+  python tools/offline_data/fetch_sources.py
+Import into an isolated schema and write dumps/counts:
+  python tools/offline_data/import_sql_profiles.py --client <mariadb> --host 127.0.0.1 --port 3307
+base dump(s): 190
+  ... 190 tw_world_*.sql files in total
+world updates applied: 155 (20260504194945_world.sql .. 20261105122508_world.sql)
+engine: MariaDB 10.6.22
+world tables in schema: 190
+personal data: reserved_name (player-chosen names) dropped after import; never dumped
+not imported: sql/database_updates/character, account/auth schemas, or any per-user data
+
+2. World row counts after all updates
+------------------------------------
+  creature_template              14343
+  creature                       88805
+  creature_loot_template        427661
+  item_template                  26544
+  creature_questrelation          6127
+  quest_template                  6708
+  reference loot rows            29494  (mincountOrRef < 0, skipped)
+  non-reference loot rows       398167
+  templates with loot             5368
+
+3. Exporter table and column mapping
+------------------------------------
+The exporter matches columns by name through the adapter aliases. The right column
+shows the alias actually found in this source schema.
+
+  [creature_template] source columns: 80
+    entry                    entry
+    name                     name
+    subname                  subname
+    display                  display_id1
+    min_level                level_min
+    max_level                level_max
+    health_min               health_min
+    health_max               health_max
+    mana_min                 mana_min
+    damage_min               dmg_min
+    damage_max               dmg_max
+    attack_time              base_attack_time
+    faction                  faction
+    rank                     rank
+    creature_type            type
+    npc_flags                npc_flags
+    scale                    scale
+    speed_run                speed_run
+    detection_range          detection_range
+    loot_id                  loot_id
+    armor                    armor
+
+  [creature] source columns: 18
+    guid                     available, not serialized
+    id                       id
+    map                      map
+    position_x               position_x
+    position_y               position_y
+    position_z               position_z
+    orientation              orientation
+    respawn                  spawntimesecsmin
+
+  [creature_loot_template] source columns: 7
+    entry                    entry
+    item                     item
+    chance                   ChanceOrQuestChance
+    min_count_or_ref         mincountOrRef
+    max_count                maxcount
+    group                    available, not serialized
+    condition                available, not serialized
+
+  [item_template] source columns: 130
+    entry                    entry
+    name                     name
+    description              description
+    display                  display_id
+    quality                  quality
+    inventory_type           inventory_type
+    item_level               item_level
+    required_level           required_level
+    stackable                stackable
+    buy_price                buy_price
+    sell_price               sell_price
+    armor                    armor
+    delay                    delay
+    damage_min               dmg_min1
+    damage_max               dmg_max1
+    class                    class
+    subclass                 subclass
+    allowable_class          allowable_class
+    required_skill           required_skill
+    required_skill_rank      required_skill_rank
+    max_count                max_count
+    bonding                  bonding
+    block                    block
+    stat_type                stat_type1
+    stat_value               stat_value1
+
+  [creature_questrelation] source columns: 2
+    id                       id
+    quest                    quest
+
+  [quest_template] source columns: 129
+    entry                    entry
+    title                    Title
+    details                  Details
+    completion               EndText
+    level                    QuestLevel
+    req_creature_1           ReqCreatureOrGOId1
+    req_item_1               ReqItemId1
+    req_count_1              ReqCreatureOrGOCount1
+    objective_text_1         ObjectiveText1
+    xp                       RewXP
+    money                    RewOrReqMoney
+    reward_item              RewItemId1
+    reward_count             RewItemCount1
+    reward_choice_item       available, not serialized
+
+4. Missing and incompatible data
+--------------------------------
+Logical exporter fields with no source column: none
+
+Integrity checks against the merged schema:
+  loot rows pointing to a missing non-reference item: 0
+  spawns pointing to a missing creature template:      0
+  quest relations pointing to a missing quest:         0
+  creature templates whose loot table is absent:       130
+  loot tables containing only reference rows:          6
+
+Known incompatible or not-yet-exported data (reported, never substituted):
+  - creature_template has a single faction column; no hostility matrix is imported.
+  - replication/source markers such as id2..id4 on creature spawns are ignored.
+  - spawn respawn uses spawntimesecsmin; spawntimesecsmax, wander_distance,
+    health_percent, mana_percent and spawn_flags are not serialized.
+  - 29494 reference-loot rows are skipped; reference tables are not
+    expanded into concrete items yet, so those drop chances are incomplete.
+  - loot groupid and condition_id are not serialized (group rolls and conditions are lost).
+  - creature equipment templates, per-spawn health/mana and movement data are not serialized.
+  - creature spells/abilities are not imported; SPEL remains the documented fixed subset.
+  - quests: only objective 1 is imported, only the first creature_questrelation giver is
+    used, creature_involvedrelation (turn-in) is not imported, and objectives 2-4 are ignored.
+  - quest XP is present as RewXP and is exported as-is.
+  - completion text uses EndText; money uses RewOrReqMoney (negative required money is
+    clamped to 0); the W3DO format stores 3 fixed rewards, choice rewards are not used.
+  - only six world tables feed the exporter; the remaining world tables are imported and
+    dumped but not consumed yet.
+
+5. Runtime limits and test pack
+-------------------------------
+3DS loader caps: creatures 4096, spawns 16384, loot tables 4096, items 8192, quests 2048.
+A whole-world pack exceeds these caps, so the exporter scopes templates, loot, items and
+quests to the requested --tiles rectangle. Full dumps remain available for later zoning.
+Runtime entity pool: 56 entities = player + 4 companions + 51 creatures. Only the first 51
+spawns in file order are instantiated; the rest stay loaded but do not appear. Spawns are
+not proximity-sorted yet, so a dense tile pack is thinned out rather than shown completely.
+
+test pack: turtle_elwynn.w3do
+  region: tiles 32.0 48.0 33.0 49.0: 291 spawns, 38 templates, 210 loot rows, 186 items, 29 quests; exported 21 quests with objective 1
+  counts: creatures=38, spawns=291, items=186, spells=15, bots=4, quests=21
+  errors: 0; warnings: 0
+  reference loot rows skipped: 9
+
+6. Reproduce
+------------
+  python tools/offline_data/fetch_sources.py
+  python tools/offline_data/import_sql_profiles.py --client <mariadb> --host 127.0.0.1 --port 3307
+  python tools/offline_data/export_offline_data.py --sql turtle_source/export \
+      --out build/offline/turtle_elwynn3.w3do --profile turtle --map 0 --tiles 32 48 33 49 \
+      --revision "tortoise-wow@48cb227f2cb698920dc2f60eeadd6546243eb75e"
+  python tools/offline_data/build_import_reports.py
+
+7. Licensing
+------------
+The upstream license remains in turtle_source/LICENSE and is not modified.
+This stage stores server-side world data only; no client game assets are redistributed.

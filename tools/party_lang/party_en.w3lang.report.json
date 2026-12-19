@@ -1,0 +1,35 @@
+{
+  "name": "B-D124",
+  "vocab": 98,
+  "dim": 124,
+  "block": 256,
+  "use_pos": true,
+  "quant": "q15",
+  "scale": 4096.0,
+  "seed": 20261117,
+  "position": "add pos_emb[min(pos, block-1)] to token_emb at every token",
+  "anchors": false,
+  "metrics": {
+    "test_loss": 0.14267566499240095,
+    "test_ppl": 1.1533556673777232,
+    "avg_generation_ms": 7.62,
+    "repetition": 0.0,
+    "personality_distinct": 1.0,
+    "params": 211147,
+    "best_val": 0.49919259759950824
+  },
+  "clipping": 0,
+  "golden_max_fp32_diff": 0.016653,
+  "file_bytes": 432972,
+  "crc": 562333189,
+  "sections": [
+    "CONF",
+    "VOCB",
+    "Q15W",
+    "TMPL",
+    "INTT",
+    "PERS",
+    "GOLD"
+  ],
+  "golden_records": 3
+}

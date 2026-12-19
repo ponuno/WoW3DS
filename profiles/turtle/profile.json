@@ -1,0 +1,12 @@
+{
+  "profile_id": "turtle",
+  "display_name": "Turtle WoW",
+  "client_auth_build": 7272,
+  "client_world_build": 5875,
+  "world_data": "world.w3do",
+  "save_directory": "saves/",
+  "ai_model": "party.w3nn",
+  "asset_directory": "assets/",
+  "required_world_pack": true,
+  "legacy_migration": null
+}

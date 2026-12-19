@@ -1,5 +1,5 @@
-#---------------------------------------------------------------------------------
-# w3dproto — devkitARM / libctru / citro3d (based on the devkitPro 3DS template)
+﻿#---------------------------------------------------------------------------------
+# w3dproto вЂ” devkitARM / libctru / citro3d (based on the devkitPro 3DS template)
 #---------------------------------------------------------------------------------
 .SUFFIXES:
 
@@ -24,9 +24,12 @@ OPENDSP_TAG ?= v1.3.1
 
 TARGET		:=	w3dproto
 BUILD		:=	build
-SOURCES		:=	source ../net ../net/offline
+FOREVER_DIR	:=	../net/forever
+MBEDTLS_DIR	:=	$(FOREVER_DIR)/extern/mbedtls/library
+MINIZ_DIR	:=	$(FOREVER_DIR)/extern/miniz
+SOURCES		:=	source ../net ../net/offline ../net/offline/slm ../net/offline/events ../net/offline/movement ../net/offline/personality ../net/offline/emotions ../net/offline/memory ../net/offline/dialogue $(FOREVER_DIR) $(MBEDTLS_DIR) $(MINIZ_DIR)
 DATA		:=	data
-INCLUDES	:=	include ../common ../net $(OPENDSP_REL)/include
+INCLUDES	:=	include ../common ../net $(FOREVER_DIR) $(FOREVER_DIR)/extern/mbedtls/include $(MINIZ_DIR) $(OPENDSP_REL)/include
 GRAPHICS	:=
 ROMFS		:=	romfs
 
@@ -45,7 +48,7 @@ CFLAGS	:=	-g -Wall $(OPT) -mword-relocations \
 			-ffunction-sections \
 			$(ARCH)
 
-CFLAGS	+=	$(INCLUDE) -D__3DS__
+CFLAGS	+=	$(INCLUDE) -D__3DS__ -DMBEDTLS_CONFIG_FILE='"mbedtls_config_3ds.h"'
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++20 -Wno-psabi   # psabi: GCC 7.1 ABI notes, harmless
 
@@ -71,8 +74,8 @@ export VPATH	:=	$(foreach dir,$(SOURCES),$(CURDIR)/$(dir)) \
 
 export DEPSDIR	:=	$(CURDIR)/$(BUILD)
 
-CFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c)))
-CPPFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp)))
+CFILES		:=	$(filter-out net_sockets.c miniz_zip.c,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.c))))
+CPPFILES	:=	$(filter-out w3dfprobe.cpp w3dfdata.cpp fdata.cpp,$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.cpp))))
 SFILES		:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.s)))
 PICAFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.v.pica)))
 SHLISTFILES	:=	$(foreach dir,$(SOURCES),$(notdir $(wildcard $(dir)/*.shlist)))
@@ -132,7 +135,7 @@ CIA_ID		:=	0xF7D3B
 CIA_NAME	:=	$(TARGET)-124
 CIA_LABEL	:=	$(APP_TITLE) (124 MB)
 else
-CIA_ID		:=	0xF7D3A
+CIA_ID		:=	0xF7D42
 CIA_NAME	:=	$(TARGET)
 CIA_LABEL	:=	$(APP_TITLE)
 endif

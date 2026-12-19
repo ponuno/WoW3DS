@@ -43,6 +43,7 @@ enum : uint16_t {
     PLAYER_XP = 716, PLAYER_NEXT_LEVEL_XP = 717, PLAYER_REST_STATE_EXPERIENCE = 1175, PLAYER_FIELD_COINAGE = 1176,
     PLAYER_SKILL_INFO_1_1 = 718,   // 128 slots x 3 fields: [id | step << 16] [value | max << 16] [temporary bonus | permanent bonus << 16] (int16 each)
     PLAYER_CHARACTER_POINTS1 = 1102,
+    PLAYER_QUEST_LOG_1_1 = 198,   // 3 fields per slot: id, counters | state << 24, timer
     PLAYER_END = 1282,
     // items and bags
     ITEM_FIELD_OWNER = 6, ITEM_FIELD_CONTAINED = 8, ITEM_FIELD_STACK_COUNT = 14, ITEM_FIELD_DURABILITY = 46,
@@ -268,6 +269,10 @@ private:
     std::unordered_map<uint64_t, std::string> playerNames_;
     std::unordered_map<uint32_t, std::pair<std::string, std::string>> creatureNames_;
     std::unordered_map<uint32_t, std::pair<uint8_t, uint8_t>> creatureRank_;   // entry -> rank, type
+public:
+    uint32_t creatureTypeFlags(uint32_t entry) const { auto it = creatureTypeFlags_.find(entry); return it == creatureTypeFlags_.end() ? 0 : it->second; }
+private:
+    std::unordered_map<uint32_t, uint32_t> creatureTypeFlags_;   // entry -> type flags
     std::unordered_map<uint32_t, std::string> goNames_;
     std::unordered_map<uint32_t, GoInfo> goInfo_;
     std::vector<uint64_t> created_;

@@ -1371,8 +1371,11 @@ static uint32_t addModelFromGameImpl(PackWriter& pack, const DataDir& data, cons
         if (b.textureIndex < mdl.textureLookup.size()) {
             uint16_t ti = mdl.textureLookup[b.textureIndex];
             if (ti < mdl.textures.size() && mdl.textures[ti].type == 0 && !mdl.textures[ti].filename.empty()) {
+                // WoWVita (Lite hotfix): one BLP is one pack entry, converted the way its FIRST use asked - an atlas whose
+                // opaque part (a trunk) came first lost the alpha its alpha-keyed part (the leaves) needs. A model's
+                // texture now always keeps the alpha it has; an opaque part ignores it when drawn.
                 uint32_t tid = addTextureFromGame(pack, data, mdl.textures[ti].filename, o.modelTex, o.texFormat,
-                                                  s.blend != W3D_BLEND_OPAQUE, o.verbose);
+                                                  true, o.verbose);
                 if (tid) {
                     ++st.texturesOk;
                     auto [it, fresh] = texSlot.emplace(tid, (uint32_t)src.texIds.size());
@@ -1480,11 +1483,23 @@ static uint32_t addModelFromGameImpl(PackWriter& pack, const DataDir& data, cons
                 ++st.m2CollSimplified;
             }
         }
+        // The collision hull of a thin model (the beams and rails round a platform: Silverpine's Rot Hide Graveyard) can be
+        // wider than what is drawn - an invisible wall. A drawn model's hull is held inside its drawn extent (plus 5 cm).
+        // A collision-only model has nothing drawn: kept as it is.
+        bool clampToDrawn = !collisionOnly && mdl.vertices.size() >= 4;
+        glm::vec3 dmin(1e30f), dmax(-1e30f);
+        if (clampToDrawn) {
+            for (const auto& dv : mdl.vertices) { dmin = glm::min(dmin, dv.position); dmax = glm::max(dmax, dv.position); }
+            const glm::vec3 ext = dmax - dmin;
+            if (!(ext.x > 0.01f || ext.y > 0.01f || ext.z > 0.01f)) clampToDrawn = false;
+            dmin -= glm::vec3(0.05f); dmax += glm::vec3(0.05f);
+        }
         std::vector<float> c;
         c.reserve(ci.size() * 3);
         for (size_t k = 0; k + 2 < ci.size(); k += 3) {
             for (uint32_t vi : {ci[k], ci[k + 1], ci[k + 2]}) {
-                const auto& v = mdl.collisionVertices[vi];
+                glm::vec3 v = mdl.collisionVertices[vi];
+                if (clampToDrawn) v = glm::clamp(v, dmin, dmax);
                 c.insert(c.end(), {v.x, v.y, v.z});
             }
         }
@@ -1554,7 +1569,7 @@ uint32_t addItemModel(PackWriter& pack, const DataDir& data, const std::string& 
                 if (replaced(ti)) path = texPath;
                 if (path.empty() && mdl.textures[ti].type == 0) path = mdl.textures[ti].filename;
                 if (!path.empty()) {
-                    uint32_t tid = addTextureFromGame(pack, data, path, o.itemTex, o.texFormat, s.blend != W3D_BLEND_OPAQUE, o.verbose);
+                    uint32_t tid = addTextureFromGame(pack, data, path, o.itemTex, o.texFormat, true, o.verbose);   // (alpha kept: see above)
                     if (tid) {
                         ++st.texturesOk;
                         auto [it, fresh] = texSlot.emplace(tid, (uint32_t)src.texIds.size());

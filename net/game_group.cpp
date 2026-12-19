@@ -23,6 +23,7 @@ enum : uint16_t {
     CMSG_GROUP_INVITE = 0x06E, SMSG_GROUP_INVITE = 0x06F, CMSG_GROUP_ACCEPT = 0x072, CMSG_GROUP_DECLINE = 0x073,
     SMSG_GROUP_DECLINE = 0x074, CMSG_GROUP_UNINVITE = 0x075, SMSG_GROUP_UNINVITE = 0x077, CMSG_GROUP_SET_LEADER = 0x078,
     SMSG_GROUP_SET_LEADER = 0x079, CMSG_GROUP_DISBAND = 0x07B, SMSG_GROUP_DESTROYED = 0x07C, SMSG_GROUP_LIST = 0x07D,
+    CMSG_RESET_INSTANCES = 0x31D, SMSG_INSTANCE_RESET = 0x31E, SMSG_INSTANCE_RESET_FAILED = 0x31F,
     SMSG_PARTY_MEMBER_STATS = 0x07E, SMSG_PARTY_COMMAND_RESULT = 0x07F, CMSG_REQUEST_PARTY_MEMBER_STATS = 0x27F,
     SMSG_PARTY_MEMBER_STATS_FULL = 0x2F2,
 };
@@ -83,6 +84,11 @@ void GameSession::leaveGroup(uint32_t nowMs) {
     send(CMSG_GROUP_DISBAND, {}, nowMs);
 }
 
+void GameSession::resetInstances(uint32_t nowMs) {
+    if (party.inGroup && !isLeader()) { fail("Only the party leader can reset the dungeons.", nowMs); return; }
+    send(CMSG_RESET_INSTANCES, {}, nowMs);
+}
+
 void GameSession::uninvite(const std::string& name, uint32_t nowMs) {
     Writer w;
     w.cstr(name);
@@ -109,6 +115,18 @@ bool GameSession::handleGroup(uint16_t op, const Bytes& data, uint32_t nowMs) {
         case SMSG_GROUP_DECLINE: {
             std::string who = r.cstr();
             if (!r.bad) addLocal(who + " declines your group invitation.", nowMs);
+            return true;
+        }
+        case SMSG_INSTANCE_RESET: {   // u32 map
+            r.u32();
+            if (!r.bad) addLocal("An instance has been reset.", nowMs);
+            return true;
+        }
+        case SMSG_INSTANCE_RESET_FAILED: {   // u32 reason (0 players inside, 1 offline, 2 zoning), u32 map
+            const uint32_t why = r.u32();
+            r.u32();
+            if (!r.bad) fail(why == 0 ? "Cannot reset an instance: there are players still inside." : why == 1 ? "Cannot reset an instance: a member is offline."
+                                      : "Cannot reset an instance: a member is zoning in.", nowMs);
             return true;
         }
         case SMSG_PARTY_COMMAND_RESULT: {

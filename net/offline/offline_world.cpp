@@ -4,12 +4,16 @@
 // below. The simulation advances in fixed 50 ms steps, uses integer health/damage and a seeded
 // xorshift RNG, so the same inputs (seed, positions, actions, time) produce the same result.
 #include "offline_core.hpp"
+#include "offline_data.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 
 #include "offline_bots.hpp"
+#include "movement/human_movement.hpp"
+#include "emotions/emote_resolver.hpp"
 
 namespace w3n {
 namespace offline {
@@ -73,14 +77,30 @@ void World::reset(uint32_t nowMs, uint32_t seed, const CharacterProfile& player,
                   const std::array<CharacterProfile, kMaxParty>& bots, bool botsEnabled) {
     for (Entity& e : pool_) e = Entity();
     eventCount_ = 0;
+    aiEvents_.reset();
+    aiEvents_.setProfile(data_ && data_->profileId == "turtle" ? 1 : 0);
+    partyInCombat_ = false;
     questLog_.clear();
+    completedQuests_.clear();
     player_ = nullptr;
     for (Entity*& b : bots_) b = nullptr;
     botsEnabled_ = botsEnabled;
+    partyMask_ = 0x0F;
     seed_ = seed ? seed : 1;
     rng_.seed(seed_);
     now_ = lastStepMs_ = nowMs;
     tick_ = 0;
+    for (ItemInstance& it : items_) it = ItemInstance();
+    itemCount_ = 0;
+    nextItemId_ = 1;
+    if (!spawnStates_) spawnStates_ = std::make_unique<SpawnStateSlot[]>(kMaxSpawnStates);
+    for (int i = 0; i < kMaxSpawnStates; ++i) spawnStates_[i] = SpawnStateSlot();
+    spawnStateClock_ = 0;
+    streamStats_ = StreamStats();
+    zoneId_ = data_ ? data_->zoneId : 0;
+    mapId_ = player.mapId ? player.mapId : (data_ ? data_->mapId : 0);
+    lastStreamMs_ = 0;
+    lastStreamX_ = lastStreamY_ = 0;
 
     profiles_[0] = player;
     profiles_[0].isBot = false;
@@ -177,14 +197,19 @@ void World::reset(uint32_t nowMs, uint32_t seed, const CharacterProfile& player,
         p.x = e.x; p.y = e.y; p.z = e.z; p.o = e.o;
     }
 
-    // ---- creatures from the immutable spawn list
-    if (data_) {
+    // ---- creatures: v2 keeps the legacy first-N list; v3 activates the nearest resident spawns
+    if (data_ && data_->streamed && data_->pack) {
+        updateStreaming(nowMs);
+    } else if (data_) {
         int idx = 0;
         for (const Spawn& s : data_->spawns) {
             if (idx >= kMaxEntities - 5) break;
             spawnCreature(s, nowMs, idx++);
         }
     }
+    streamStats_.activeCreatures = 0;
+    for (const Entity& e : pool_)
+        if (e.used && e.objType == 3) ++streamStats_.activeCreatures;
     commands_ = PartyCommandState();
     emitText(SimEvent::Message, 0, "Offline world ready");
     applyGround(*player_);
@@ -193,7 +218,9 @@ void World::reset(uint32_t nowMs, uint32_t seed, const CharacterProfile& player,
 void World::spawnCreature(const Spawn& s, uint32_t nowMs, int index) {
     const CreatureTemplate* t = data_ ? data_->creature(s.entry) : nullptr;
     if (!t) return;
-    const uint64_t guid = 0xF130000000000000ull | ((uint64_t)(t->entry & 0xFFFFFF) << 24) | (uint64_t)(uint32_t)(index + 1);
+    const uint64_t guid = s.guid
+        ? (0xF130000000000000ull | (uint64_t)s.guid)
+        : (0xF130000000000000ull | ((uint64_t)(t->entry & 0xFFFFFF) << 24) | (uint64_t)(uint32_t)(index + 1));
     if (entity(guid)) return;
     Entity& e = allocate(guid);
     if (!e.used) return;
@@ -228,6 +255,163 @@ void World::spawnCreature(const Spawn& s, uint32_t nowMs, int index) {
     e.lootCount = 0;
     e.dead = false;
     applyGround(e);
+}
+
+SpawnRuntimeState* World::findSpawnState(uint32_t guid) {
+    if (!spawnStates_) return nullptr;
+    for (int i = 0; i < kMaxSpawnStates; ++i) {
+        SpawnRuntimeState& s = spawnStates_[i].state;
+        if (s.used && s.guid == guid) return &s;
+    }
+    return nullptr;
+}
+
+SpawnRuntimeState& World::ensureSpawnState(uint32_t guid) {
+    if (!spawnStates_) spawnStates_ = std::make_unique<SpawnStateSlot[]>(kMaxSpawnStates);
+    SpawnStateSlot* freeSlot = nullptr;
+    SpawnStateSlot* oldest = &spawnStates_[0];
+    for (int i = 0; i < kMaxSpawnStates; ++i) {
+        SpawnStateSlot& slot = spawnStates_[i];
+        if (slot.state.used && slot.state.guid == guid) return slot.state;
+        if (!slot.state.used && !freeSlot) freeSlot = &slot;
+        if (slot.lastUse < oldest->lastUse) oldest = &slot;
+    }
+    SpawnStateSlot& slot = freeSlot ? *freeSlot : *oldest;
+    slot.state = SpawnRuntimeState();
+    slot.state.guid = guid;
+    slot.state.used = 1;
+    slot.lastUse = ++spawnStateClock_;
+    return slot.state;
+}
+
+void World::applySpawnState(Entity& e, const SpawnRuntimeState& st, uint32_t nowMs) {
+    (void)nowMs;
+    e.dead = st.dead != 0;
+    e.looted = st.looted != 0;
+    e.lootMoney = st.money;
+    e.lootCount = std::min<uint8_t>(st.lootCount, kMaxLoot);
+    for (int i = 0; i < e.lootCount; ++i) e.loot[i] = st.loot[(size_t)i];
+    e.respawnAtMs = st.respawnAtMs;
+    if (e.dead) {
+        e.hp = 0;
+        e.aiState = 4;
+        e.victim = e.target = 0;
+    }
+}
+
+void World::saveEntityState(Entity& e) {
+    if (e.objType != 3 || !e.guid) return;
+    const uint32_t spawnGuid = (uint32_t)(e.guid & 0xFFFFFFFFu);
+    if (!spawnGuid) return;
+    if (!e.dead && !e.looted && !e.lootCount && !e.respawnAtMs) {
+        if (SpawnRuntimeState* st = findSpawnState(spawnGuid)) *st = SpawnRuntimeState();
+        return;
+    }
+    SpawnRuntimeState& st = ensureSpawnState(spawnGuid);
+    st.dead = e.dead ? 1 : 0;
+    st.looted = e.looted ? 1 : 0;
+    st.respawnAtMs = e.respawnAtMs;
+    st.money = e.lootMoney;
+    st.lootCount = std::min<uint8_t>(e.lootCount, kMaxLoot);
+    for (int i = 0; i < st.lootCount; ++i) st.loot[(size_t)i] = e.loot[(size_t)i];
+}
+
+void World::updateStreaming(uint32_t nowMs) {
+    if (!data_ || !data_->streamed || !data_->pack || !player_) return;
+    Entity& p = *player_;
+    const float moved = std::sqrt((p.x - lastStreamX_) * (p.x - lastStreamX_) +
+                                  (p.y - lastStreamY_) * (p.y - lastStreamY_));
+    if (lastStreamMs_ && nowMs - lastStreamMs_ < 250 && moved < 32.0f) return;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    lastStreamMs_ = nowMs;
+    lastStreamX_ = p.x;
+    lastStreamY_ = p.y;
+    ++streamStats_.updates;
+
+    std::string err;
+    if (!data_->pack->ensureAround(mapId_, p.x, p.y, 1, err)) return;
+    data_->pack->evictFar(p.x, p.y, 3000.0f);
+    data_->pack->collectSpawns(mapId_, streamCandidates_);
+    streamStats_.peakResidentSpawns = std::max<uint32_t>(streamStats_.peakResidentSpawns,
+                                                         (uint32_t)streamCandidates_.size());
+    std::sort(streamCandidates_.begin(), streamCandidates_.end(), [&](const Spawn& a, const Spawn& b) {
+        const float ax = a.x - p.x, ay = a.y - p.y;
+        const float bx = b.x - p.x, by = b.y - p.y;
+        return ax * ax + ay * ay < bx * bx + by * by;
+    });
+
+    constexpr uint32_t kCapacity = kMaxEntities - 5;
+    constexpr float kActivateDist = 300.0f;
+    constexpr float kDeactivateDist = 420.0f;
+
+    // The desired set is the nearest spawns that can be represented by the current pool. A
+    // dead+already-looted spawn is skipped until its respawn timer expires.
+    std::vector<Spawn> desired;
+    desired.reserve(kCapacity);
+    for (const Spawn& s : streamCandidates_) {
+        if (desired.size() >= kCapacity) break;
+        const uint32_t sg = s.guid ? s.guid : (s.entry ^ (uint32_t)desired.size());
+        const float dx = s.x - p.x, dy = s.y - p.y;
+        if (dx * dx + dy * dy > kActivateDist * kActivateDist) break;
+        if (SpawnRuntimeState* st = findSpawnState(sg)) {
+            if (st->dead && st->looted && st->respawnAtMs > nowMs) continue;
+            if (st->dead && st->respawnAtMs <= nowMs) *st = SpawnRuntimeState();
+        }
+        desired.push_back(s);
+    }
+
+    uint32_t active = 0;
+    for (Entity& e : pool_) if (e.used && e.objType == 3) ++active;
+
+    for (Entity& e : pool_) {
+        if (!e.used || e.objType != 3) continue;
+        const uint32_t sg = (uint32_t)(e.guid & 0xFFFFFFFFu);
+        bool wanted = false;
+        for (const Spawn& s : desired)
+            if ((s.guid ? s.guid : (s.entry ^ 0)) == sg) { wanted = true; break; }
+        const float dx = e.x - p.x, dy = e.y - p.y;
+        const float dist = std::sqrt(dx * dx + dy * dy);
+        const bool combat = e.victim != 0 || (e.lastAttacker != 0 && nowMs - e.lastDamageMs < 5000);
+        const bool far = dist > kDeactivateDist;
+        const bool replace = !wanted && (active >= kCapacity || dist > kActivateDist);
+        if (combat || (!far && !replace)) continue;
+        saveEntityState(e);
+        e = Entity();
+        --active;
+        ++streamStats_.deactivations;
+    }
+
+    for (const Spawn& s : desired) {
+        if (active >= kCapacity) break;
+        const uint32_t sg = s.guid ? s.guid : (s.entry ^ 0);
+        const uint64_t guid = 0xF130000000000000ull | (uint64_t)sg;
+        if (entity(guid)) continue;
+        SpawnRuntimeState* st = findSpawnState(sg);
+        if (st && st->dead && st->looted && st->respawnAtMs > nowMs) continue;
+        spawnCreature(s, nowMs, 0);
+        if (Entity* e = entity(guid)) {
+            if (st) applySpawnState(*e, *st, nowMs);
+            ++active;
+            ++streamStats_.activations;
+        }
+    }
+
+    if (const RegionInfo* region = data_->pack->regionForPoint(mapId_, p.x, p.y)) {
+        if (region->zoneId && region->zoneId != zoneId_) {
+            zoneId_ = region->zoneId;
+            emit(SimEvent::ZoneChanged, p.guid, 0, 0, (int32_t)zoneId_);
+        }
+    }
+
+    streamStats_.activeCreatures = active;
+    uint32_t states = 0;
+    if (spawnStates_)
+        for (int i = 0; i < kMaxSpawnStates; ++i) if (spawnStates_[i].state.used) ++states;
+    streamStats_.stateEntries = states;
+    const auto t1 = std::chrono::steady_clock::now();
+    streamStats_.lastUpdateUs = (uint32_t)std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+    streamStats_.maxUpdateUs = std::max(streamStats_.maxUpdateUs, streamStats_.lastUpdateUs);
 }
 
 // ---------------------------------------------------------------- events
@@ -276,8 +460,10 @@ bool World::hostileTowards(const Entity& a, const Entity& b) const {
 
 int World::alivePartyMembers() const {
     int n = player_ && player_->alive() ? 1 : 0;
-    for (Entity* b : bots_)
-        if (b && b->alive()) ++n;
+    for (int i = 0; i < kMaxParty; ++i) {
+        const Entity* b = bots_[i];
+        if (b && b->alive() && companionInParty(i)) ++n;
+    }
     return n;
 }
 
@@ -287,7 +473,8 @@ int World::injuredPartyMembers(int belowPercent) const {
         return e && e->alive() && e->maxHp && (int)(e->hp * 100 / (int32_t)e->maxHp) < belowPercent;
     };
     if (hurt(player_)) ++n;
-    for (Entity* b : bots_) if (hurt(b)) ++n;
+    for (int i = 0; i < kMaxParty; ++i)
+        if (companionInParty(i) && hurt(bots_[i])) ++n;
     return n;
 }
 
@@ -298,7 +485,8 @@ float World::partyHealthFraction() const {
         hp += e->hp; max += e->maxHp;
     };
     add(player_);
-    for (Entity* b : bots_) add(b);
+    for (int i = 0; i < kMaxParty; ++i)
+        if (companionInParty(i)) add(bots_[i]);
     return max ? (float)hp / (float)max : 0.0f;
 }
 
@@ -311,7 +499,8 @@ float World::lowestPartyHealthFraction(uint64_t* who) const {
         if (f < best) { best = f; at = e->guid; }
     };
     add(player_);
-    for (Entity* b : bots_) add(b);
+    for (int i = 0; i < kMaxParty; ++i)
+        if (companionInParty(i)) add(bots_[i]);
     if (who) *who = at;
     return best;
 }
@@ -374,9 +563,15 @@ void World::taunt(Entity& target, uint64_t who) {
     int32_t top = 0;
     for (uint8_t i = 0; i < target.threatCount; ++i) top = std::max(top, target.threat[i].value);
     addThreat(target, who, top + 1 - threatOf(target, who));
+    const uint64_t before = target.victim;
     target.victim = who;
     target.target = who;
     emit(SimEvent::ThreatChanged, who, target.guid, 0, top + 1);
+    // The tank pulled a creature off the healer: a verified protection event.
+    const Entity* healer = bot(1);
+    const Entity* tank = bot(0);
+    if (healer && tank && before == healer->guid && who == tank->guid && healer->guid != tank->guid)
+        aiEvent(AiProtected, tank, healer, (int32_t)healer->botIndex + 1, target.entry);
 }
 
 uint64_t World::highestThreatTarget(const Entity& e) const {
@@ -385,6 +580,7 @@ uint64_t World::highestThreatTarget(const Entity& e) const {
     for (uint8_t i = 0; i < e.threatCount; ++i) {
         const Entity* who = entity(e.threat[i].who);
         if (!who || !who->alive()) continue;
+        if (who->bot && !companionInParty(who->botIndex)) continue;
         if (e.threat[i].value > bestV) { bestV = e.threat[i].value; best = e.threat[i].who; }
     }
     return best;
@@ -397,6 +593,7 @@ void World::updateThreatDecay(uint32_t nowMs) {
         for (uint8_t i = 0; i < e.threatCount; ++i) {
             const Entity* who = entity(e.threat[i].who);
             if (!who || !who->alive() || dist2d(e.x, e.y, who->x, who->y) > 60.0f) continue;
+            if (who->bot && !companionInParty(who->botIndex)) continue;
             e.threat[out++] = e.threat[i];
         }
         e.threatCount = out;
@@ -415,6 +612,38 @@ void World::applyGround(Entity& e) {
 void World::setPosition(Entity& e, float x, float y, float z, float o) {
     e.x = x; e.y = y; e.z = z; e.o = o;
     if (!e.self && !e.bot) { e.homeX = x; e.homeY = y; e.homeZ = z; e.homeO = o; }
+}
+
+void World::teleportTo(uint32_t mapId, float x, float y, float z, float o, uint32_t nowMs) {
+    if (!player_) return;
+    // Preserve killed/looted state for every old-map creature before dropping the pool.
+    for (Entity& e : pool_) {
+        if (e.used && e.objType == 3) {
+            saveEntityState(e);
+            e = Entity();
+        }
+    }
+    mapId_ = mapId;
+    zoneId_ = 0;
+    lastStreamMs_ = 0;
+    lastStreamX_ = lastStreamY_ = 0;
+    streamCandidates_.clear();
+    setPosition(*player_, x, y, z, o);
+    player_->homeX = x; player_->homeY = y; player_->homeZ = z; player_->homeO = o;
+    player_->victim = player_->target = 0;
+    player_->castSpell = 0;
+    for (int i = 0; i < kMaxParty; ++i) {
+        if (!companionInParty(i)) continue;
+        Entity* b = bots_[(size_t)i];
+        if (!b) continue;
+        const float a = (float)i * 1.5708f + 1.2f;
+        setPosition(*b, x + std::cos(a) * 3.5f, y + std::sin(a) * 3.5f, z, o);
+        b->homeX = b->x; b->homeY = b->y; b->homeZ = b->z;
+        b->victim = b->target = 0;
+        b->castSpell = 0;
+    }
+    streamStats_.activeCreatures = 0;
+    updateStreaming(nowMs);
 }
 
 void World::moveEntity(Entity& e, float tx, float ty, uint32_t nowMs, float stopAt) {
@@ -459,6 +688,7 @@ bool World::startAttack(Entity& actor, uint64_t targetGuid, uint32_t nowMs) {
         if (t->objType == 3) t->aiState = 1;
     }
     emit(SimEvent::AttackStarted, actor.guid, t->guid, 0, 0);
+    if (actor.bot && actor.botIndex == 0) sayPhrase(0, ChatThreat);
     return true;
 }
 
@@ -668,13 +898,20 @@ void World::applyDamage(Entity& src, Entity& dst, int32_t amount, uint32_t spell
     if (!dst.alive() || amount <= 0) return;
     int32_t dmg = amount;
     if (dst.armor > 0 && school == 0) dmg = dmg - dmg * (int32_t)dst.armor / (int32_t)(dst.armor + 400);
+    if (spell == 0 && dst.blockPct > 0 && (int32_t)rng_.below(100) < (int32_t)dst.blockPct)
+        dmg = std::max<int32_t>(1, dmg - (int32_t)dst.blockValue);
     if (dmg < 1) dmg = 1;
     dst.hp -= dmg;
     dst.lastDamageMs = nowMs;
+    if (src.objType == 3 && dst.objType != 3) dst.lastAttacker = src.guid;
     dst.incomingDamage = std::min<int32_t>(dst.incomingDamage + dmg, 100000);
     if (dst.powerType == 1 && dst.alive())   // rage from being hit
         dst.power = std::min<int32_t>(dst.power + 5, (int32_t)dst.maxPower);
     emit(SimEvent::Damage, src.guid, dst.guid, spell, dmg, school);
+    // Verified damage for the AI layers. Only party-involved hits are published; the ring is
+    // bounded, so a 56-entity brawl cannot grow memory.
+    if (dst.bot || dst.self) aiEvent(AiDamageTaken, &src, &dst, dmg);
+    else if (src.bot || src.self) aiEvent(AiDamageDealt, &src, &dst, dmg);
     if (dst.hp <= 0) { dst.hp = 0; onDeath(dst, src, nowMs); return; }
     if (dst.objType == 3 && src.guid) {
         addThreat(dst, src.guid, dmg);
@@ -694,6 +931,15 @@ void World::applyHeal(Entity& src, Entity& dst, int32_t amount, uint32_t spell, 
     dst.hp = std::min<int32_t>(dst.hp + amount, (int32_t)dst.maxHp);
     const int32_t healed = dst.hp - before;
     emit(SimEvent::Heal, src.guid, dst.guid, spell, healed, 0);
+    if (healed > 0 && (src.bot || src.self)) {
+        const int32_t pctBefore = dst.maxHp ? before * 100 / (int32_t)dst.maxHp : 100;
+        const int32_t pctAfter = dst.maxHp ? dst.hp * 100 / (int32_t)dst.maxHp : 100;
+        if (pctBefore < 20 && pctAfter >= 40) {
+            const int srcIndex = src.bot ? (int)src.botIndex + 1 : 0;
+            aiEvent(AiRescue, &src, &dst, srcIndex, spell);
+        }
+        aiEvent(AiHeal, &src, &dst, healed, spell);
+    }
     // Healing threat: half of the effective heal, on every creature that already has the healed
     // unit on its threat table (the vanilla "healers pull aggro" rule, simplified).
     for (Entity& e : pool_) {
@@ -714,7 +960,7 @@ void World::resolveSwing(Entity& a, Entity& b, uint32_t nowMs) {
         return;
     }
     int32_t dmg = rng_.range((int32_t)a.dmgMin, (int32_t)a.dmgMax);
-    const bool crit = (int32_t)rng_.below(100) < kCritChancePct;
+    const bool crit = (int32_t)rng_.below(100) < (int32_t)a.critPct;
     if (crit) dmg *= 2;
     applyDamage(a, b, dmg, 0, 0, nowMs);
     if (a.powerType == 1 && a.alive())   // rage from landing a swing
@@ -743,6 +989,13 @@ void World::onDeath(Entity& e, Entity& killer, uint32_t nowMs) {
     e.moving = false;
     if (e.netMoveState == 1) e.netMoveState = 2;   // the client gets one stop at the death spot
     emit(SimEvent::Death, e.guid, killer.guid, 0, 0);
+    if (e.bot) {
+        aiEvent(AiBotDied, &killer, &e);
+    } else if (e.self) {
+        aiEvent(AiPlayerDied, &killer, &e);
+    } else if (e.objType == 3 && (killer.self || killer.bot)) {
+        if (e.rank > 0 || e.maxHp >= 600) aiEvent(AiBossDefeated, &killer, &e, 0, e.entry);
+    }
     if (e.objType == 3) {
         rollLoot(e);
         if (const CreatureTemplate* t = data_ ? data_->creature(e.entry) : nullptr) {
@@ -770,12 +1023,19 @@ void World::onDeath(Entity& e, Entity& killer, uint32_t nowMs) {
         }
         e.respawnAtMs = nowMs + (spawn ? spawn->respawnMs : 30000u);
         if (e.respawnAtMs < nowMs + 5000) e.respawnAtMs = nowMs + 5000;
-        emit(SimEvent::LootReady, e.guid, killer.guid, 0, (int32_t)e.lootCount);
+        // P6-D: smart/autonomous modes distribute eligible drops now; manual mode leaves everything
+        // for the player's loot window. Claimed slots disappear from the window.
+        if (loot_.mode != 0) distributeLoot(e, nowMs);
+        int left = 0;
+        for (int i = 0; i < e.lootCount; ++i) left += e.loot[(size_t)i].taken ? 0 : 1;
+        emit(SimEvent::LootReady, e.guid, killer.guid, 0, left);
     } else if (e.bot) {
         e.recoveringUntilMs = nowMs + 10000;
         e.respawnAtMs = nowMs + 10000;
+        if (e.botIndex >= 0) sayPhrase(e.botIndex, ChatBotDied);
     } else if (e.self) {
         e.respawnAtMs = 0;   // the player releases the spirit / reclaims the corpse
+        if (alivePartyMembers() == 0) sayPhrase(1, ChatWipe);
     }
 }
 
@@ -790,6 +1050,7 @@ void World::respawn(Entity& e, uint32_t nowMs) {
     e.castSpell = 0;
     e.nextSwingMs = 0;
     e.respawnAtMs = 0;
+    e.lastAttacker = 0;
     e.lootCount = 0;
     e.lootMoney = 0;
     e.looted = false;
@@ -804,6 +1065,7 @@ void World::respawn(Entity& e, uint32_t nowMs) {
     e.moving = false;
     applyGround(e);
     emit(SimEvent::Respawn, e.guid, 0, 0, 0);
+    if (e.bot || e.self) aiEvent(AiResurrected, &e, nullptr);
 }
 
 void World::rollLoot(Entity& e) {
@@ -818,15 +1080,24 @@ void World::rollLoot(Entity& e) {
     else e.lootMoney = lt->moneyMin;
     for (const LootItem& li : lt->items) {
         if (e.lootCount >= kMaxLoot) break;
-        if ((uint32_t)rng_.below(10000) >= li.chance) continue;
-        LootSlotState& s = e.loot[e.lootCount++];
+        uint32_t chance = li.chance;
+        // P6-C: the rate applies only to ordinary equipment drops. Quest items, materials,
+        // consumables, guaranteed entries (10000) and scripted loot keep their original chance,
+        // and a successful roll still yields exactly one item.
+        if (li.category == 0 && chance > 0 && chance < 10000) {
+            chance = (uint32_t)std::min<uint32_t>(10000, (uint32_t)((uint64_t)chance * loot_.equipmentRatePct / 100u));
+        }
+        if ((uint32_t)rng_.below(10000) >= chance) continue;
+        LootSlotState& s = e.loot[e.lootCount];
+        s = LootSlotState();
         s.item = li.item;
         s.count = (uint16_t)rng_.range(li.minCount, li.maxCount);
-        s.taken = false;
-    }
-    if (e.lootMoney && e.lootCount < kMaxLoot) {
-        // Money is shown as the first slot in the vanilla loot window; the server layer encodes it
-        // separately (SMSG_LOOT_RESPONSE money field), so nothing is stored here.
+        s.category = li.category;
+        if (const ItemTemplate* it = data_->item(li.item)) {
+            s.quality = (uint8_t)std::min<uint32_t>(it->quality, 5);
+            s.protectedItem = it->quality >= 3;   // rare/epic: player control by default
+        }
+        ++e.lootCount;
     }
 }
 
@@ -836,7 +1107,9 @@ bool World::openLoot(Entity& corpse, uint32_t nowMs, std::string* why) {
     if (!corpse.dead) { if (why) *why = "That creature is still alive."; return false; }
     if (corpse.looted) { if (why) *why = "There is nothing left to loot."; return false; }
     if (!player_) return false;
-    if (dist2d(player_->x, player_->y, corpse.x, corpse.y) > 6.0f) {
+    // 8 yd instead of the strict 6 yd: a party fight can legitimately drag a kill two yards while
+    // the companions keep it off the healer. Combat rules are unaffected.
+    if (dist2d(player_->x, player_->y, corpse.x, corpse.y) > 8.0f) {
         if (why) *why = "You are too far away to loot that corpse.";
         return false;
     }
@@ -844,15 +1117,7 @@ bool World::openLoot(Entity& corpse, uint32_t nowMs, std::string* why) {
 }
 
 bool World::takeLoot(Entity& corpse, int slot, uint32_t nowMs) {
-    if (slot < 0 || slot >= corpse.lootCount) return false;
-    LootSlotState& s = corpse.loot[(size_t)slot];
-    if (s.taken) return false;
-    s.taken = true;
-    addItemToPlayer(s.item, s.count, nowMs);
-    bool left = false;
-    for (int i = 0; i < corpse.lootCount; ++i) left = left || !corpse.loot[(size_t)i].taken;
-    if (!left && !corpse.lootMoney) corpse.looted = true;
-    return true;
+    return claimLoot(corpse, slot, 0, nowMs);
 }
 
 uint32_t World::takeLootMoney(Entity& corpse, uint32_t nowMs) {
@@ -863,32 +1128,6 @@ uint32_t World::takeLootMoney(Entity& corpse, uint32_t nowMs) {
     for (int i = 0; i < corpse.lootCount; ++i) left = left || !corpse.loot[(size_t)i].taken;
     if (!left) corpse.looted = true;
     return m;
-}
-
-void World::addItemToPlayer(uint32_t entry, uint16_t count, uint32_t nowMs) {
-    if (!entry || !count || !player_) return;
-    CharacterProfile& p = profiles_[0];
-    const ItemTemplate* it = data_ ? data_->item(entry) : nullptr;
-    const uint32_t stackMax = it ? std::max<uint32_t>(1u, it->maxStack) : 1u;
-    uint16_t left = count;
-    // stack into existing bag items first
-    for (uint8_t i = 0; i < p.bagCount && left; ++i) {
-        if (p.bag[i].entry != entry || p.bag[i].count >= stackMax) continue;
-        const uint16_t add = (uint16_t)std::min<uint32_t>(left, stackMax - p.bag[i].count);
-        p.bag[i].count = (uint16_t)(p.bag[i].count + add);
-        left = (uint16_t)(left - add);
-        emit(SimEvent::ItemGained, player_->guid, entry, 0, add);
-    }
-    while (left && p.bagCount < 20) {
-        BagItem& b = p.bag[p.bagCount];
-        b.entry = entry;
-        b.slot = p.bagCount;
-        b.count = (uint16_t)std::min<uint32_t>(left, stackMax);
-        left = (uint16_t)(left - b.count);
-        ++p.bagCount;
-        emit(SimEvent::ItemGained, player_->guid, entry, 0, b.count);
-    }
-    (void)nowMs;
 }
 
 void World::addMoneyToPlayer(uint32_t copper, uint32_t nowMs) {
@@ -904,20 +1143,27 @@ void World::addXp(Entity& e, uint32_t xp, uint32_t nowMs) {
     if (!xp) return;
     e.levelXp += xp;
     emit(SimEvent::XpGain, e.guid, 0, 0, (int32_t)xp);
+    bool leveled = false;
     while (e.nextLevelXp && e.levelXp >= e.nextLevelXp && e.level < 60) {
         e.levelXp -= e.nextLevelXp;
         ++e.level;
         e.nextLevelXp = xpForNextLevel(e.level);
-        e.maxHp += 20;
-        e.hp = (int32_t)e.maxHp;
-        e.maxPower += 15;
-        e.power = (int32_t)e.maxPower;
+        profiles_[0].baseMaxHp += 20;
+        profiles_[0].baseMaxPower += 15;
+        leveled = true;
         emit(SimEvent::LevelUp, e.guid, 0, 0, e.level);
     }
     CharacterProfile& p = profiles_[0];
     p.level = e.level;
     p.xp = e.levelXp;
     p.nextXp = e.nextLevelXp;
+    if (leveled) {
+        aiEvent(AiLevelUp, &e, nullptr, (int32_t)e.level);
+        recalcStats(0);
+        e.hp = (int32_t)e.maxHp;
+        e.power = (int32_t)e.maxPower;
+        syncCompanionLevels(nowMs);   // companions always share the player's level
+    }
     p.maxHp = e.maxHp;
     p.maxPower = e.maxPower;
     p.hp = e.hp;
@@ -987,7 +1233,8 @@ void World::selectCreatureTarget(Entity& e, uint32_t nowMs) {
         if (d < bestD) { bestD = d; best = p; }
     };
     consider(player_);
-    for (Entity* b : bots_) consider(b);
+    for (int i = 0; i < kMaxParty; ++i)
+        if (companionInParty(i)) consider(bots_[i]);
     if (best) {
         e.victim = best->guid;
         e.target = best->guid;
@@ -1071,6 +1318,7 @@ void World::tickEntity(Entity& e, uint32_t nowMs, bool isPlayer) {
 }
 
 void World::step(uint32_t nowMs) {
+    if (data_ && data_->streamed && data_->pack && player_) updateStreaming(nowMs);
     if (!lastStepMs_) lastStepMs_ = nowMs;
     if (nowMs < lastStepMs_) lastStepMs_ = nowMs;   // a clock reset must not stall the world
     uint32_t steps = 0;
@@ -1086,27 +1334,61 @@ void World::step(uint32_t nowMs) {
     // Too far behind (a long loading screen): drop the backlog rather than run a burst of catch-up.
     if (nowMs - lastStepMs_ > 8 * kSimStepMs) lastStepMs_ = nowMs;
     now_ = nowMs;
+
+    // Verified party-combat transition. This is a World fact, not a model guess.
+    bool inCombat = player_ && player_->victim != 0;
+    for (int i = 0; i < kMaxParty && !inCombat; ++i)
+        if (companionInParty(i) && bots_[i] && bots_[i]->alive() && bots_[i]->victim) inCombat = true;
+    if (inCombat != partyInCombat_) {
+        partyInCombat_ = inCombat;
+        aiEvent(inCombat ? AiCombatStarted : AiCombatEnded, player_, nullptr);
+    }
+}
+
+// ---------------------------------------------------------------- semantic AI events
+void World::aiEvent(uint8_t type, const Entity* src, const Entity* tgt, int32_t value,
+                    uint32_t data, const char* text) {
+    aiEvents_.setTime(now_);
+    aiEvents_.publish(type, src ? src->guid : 0, tgt ? tgt->guid : 0, value, data, text);
+}
+
+bool World::sendEmote(int botIndex, uint32_t emoteId, uint32_t nowMs) {
+    if (botIndex < 0 || botIndex >= kMaxParty) return false;
+    Entity* b = bot(botIndex);
+    if (!b || !b->alive()) return false;
+    // Hard gate: only ids that this client can map to an animation (see emote_resolver).
+    if (!isVerifiedEmote(emoteId)) return false;
+    aiEvent(AiEmote, b, nullptr, 0, emoteId);
+    emit(SimEvent::Emote, b->guid, 0, emoteId, 0);
+    (void)nowMs;
+    return true;
 }
 
 // ---------------------------------------------------------------- bots helpers used by the director
 void World::tickBot(Entity& e, uint32_t nowMs) {
     if (!botsEnabled_ || !e.bot) return;
+    // A dismissed companion is a world entity but not a party member: it stays put and does not
+    // acquire targets, heal or follow. Inviting it back resumes the normal Director behaviour.
+    if (!companionInParty(e.botIndex)) {
+        e.victim = e.target = 0;
+        e.moving = false;
+        return;
+    }
+    HumanMovementController::tick(*this, e, nowMs);
     if (e.recoveringUntilMs && nowMs < e.recoveringUntilMs) {
-        // Retreat: walk away from the fight while the recovery timer runs.
-        if (player_) {
-            const float dx = e.x - player_->x, dy = e.y - player_->y;
-            const float d = std::sqrt(dx * dx + dy * dy);
-            if (d < 14.0f) moveToward(e, e.x + (d > 0.1f ? dx / d : 1.0f) * 2.0f, e.y + (d > 0.1f ? dy / d : 0.0f) * 2.0f, nowMs, 0.0f);
-        }
+        // Retreat: fall back toward the player, away from the fight, while the recovery runs.
+        HumanMovementController::apply(*this, e, MovementState::Retreat, 0, nowMs);
         return;
     }
     if (e.nextDecisionMs > nowMs) return;
     e.nextDecisionMs = nowMs + 200;
     botThink(*this, e, nowMs);
+    if (e.botRole == (uint8_t)Role::Healer && e.powerType == 0 && e.maxPower && e.power * 100 < (int)e.maxPower * 20)
+        sayPhrase(1, ChatLowMana);
     // Rejoin if the party has been left far behind: run faster first, teleport only when it is really lost.
     if (player_) {
         const float d = dist2d(e.x, e.y, player_->x, player_->y);
-        e.speed = (d > 28.0f && !e.victim) ? 9.5f : 7.0f;
+        e.speed = (d > 28.0f && !e.victim) ? 8.0f : 7.0f;
         if (d > 90.0f) {
             e.x = player_->x + 2.0f;
             e.y = player_->y + 2.0f;
@@ -1128,27 +1410,83 @@ void World::setPartyCommand(int botIndex, uint8_t mode, uint32_t nowMs) {
     else b->recoveringUntilMs = 0;
     if (mode == 2 || mode == 3) { b->victim = 0; b->target = 0; }
     emit(SimEvent::Message, b->guid, 0, 0, mode);
+    aiEvent(AiCommand, player_, b, mode);
 }
 
 void World::setAllPartyCommands(uint8_t mode, uint32_t nowMs) {
-    for (int i = 0; i < kMaxParty; ++i) setPartyCommand(i, mode, nowMs);
+    for (int i = 0; i < kMaxParty; ++i)
+        if (companionInParty(i)) setPartyCommand(i, mode, nowMs);
 }
 
-void World::handlePartyChat(const std::string& text, uint32_t nowMs) {
-    std::string t;
-    for (char c : text) t += (char)((c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c);
-    // Commands may be prefixed with '!' or '@' so they never collide with normal party chat.
-    size_t at = 0;
-    while (at < t.size() && (t[at] == '!' || t[at] == '@' || t[at] == ' ')) ++at;
-    t = t.substr(at);
-    if (t == "follow" || t == "follow me") setAllPartyCommands(0, nowMs);
-    else if (t == "assist" || t == "attack") setAllPartyCommands(1, nowMs);
-    else if (t == "stay" || t == "hold") setAllPartyCommands(2, nowMs);
-    else if (t == "retreat" || t == "fall back") setAllPartyCommands(3, nowMs);
-    else if (t == "tank pull") { if (bot(0)) setPartyCommand(0, 1, nowMs); }
-    else if (t == "heal me") { if (bot(1)) setPartyCommand(1, 1, nowMs); }
-    else if (t.rfind("moon", 0) == 0) emitText(SimEvent::Message, player_ ? player_->guid : 0, "The party acknowledges with a moon.");
-    else emitText(SimEvent::Message, player_ ? player_->guid : 0, "Party commands: follow, assist, stay, retreat.");
+// ---------------------------------------------------------------- dynamic group membership
+void World::setPartyMask(uint8_t mask, uint32_t nowMs) {
+    for (int i = 0; i < kMaxParty; ++i) {
+        const bool want = (mask & (1u << i)) != 0;
+        if (want && !companionInParty(i)) inviteCompanion(i, nowMs);
+        else if (!want && companionInParty(i)) dismissCompanion(i, nowMs);
+    }
+}
+
+bool World::inviteCompanion(int botIndex, uint32_t nowMs) {
+    if (botIndex < 0 || botIndex >= kMaxParty) return false;
+    Entity* b = bot(botIndex);
+    if (!b) return false;
+    const bool added = !companionInParty(botIndex);
+    partyMask_ = (uint8_t)(partyMask_ | (1u << botIndex));
+    if (!added) return true;
+    // The whole point of the offline group is convenience: an invited companion is always
+    // available, regardless of distance or what it was doing while dismissed.
+    b->behavior = 1;               // defensive
+    b->tacticalMode = 1;           // assist
+    b->focusGuid = 0;
+    b->holdDps = false;
+    b->recoveringUntilMs = 0;
+    b->nextDecisionMs = nowMs;
+    b->victim = b->target = 0;
+    b->moving = false;
+    if (player_) {
+        const float a = (float)botIndex * 1.5708f + 1.2f;
+        const float tx = player_->x + std::cos(a) * 3.5f;
+        const float ty = player_->y + std::sin(a) * 3.5f;
+        if (dist2d(b->x, b->y, tx, ty) > 12.0f) {
+            setPosition(*b, tx, ty, player_->z, angleTo(tx, ty, player_->x, player_->y));
+            b->homeX = player_->x; b->homeY = player_->y; b->homeZ = player_->z; b->homeO = 0;
+        }
+    }
+    emit(SimEvent::Message, b->guid, 0, 0, 1);
+    aiEvent(AiCommand, player_, b, 1);
+    return true;
+}
+
+bool World::dismissCompanion(int botIndex, uint32_t nowMs) {
+    if (botIndex < 0 || botIndex >= kMaxParty) return false;
+    if (!companionInParty(botIndex)) return false;
+    partyMask_ = (uint8_t)(partyMask_ & ~(1u << botIndex));
+    Entity* b = bot(botIndex);
+    if (b) {
+        stopAttack(*b, nowMs);
+        cancelCast(*b, 0, nowMs);
+        b->behavior = 0;           // passive while out of the group
+        b->tacticalMode = 2;       // stay where it was dismissed
+        b->focusGuid = 0;
+        b->holdDps = false;
+        b->recoveringUntilMs = 0;
+        b->moving = false;
+        b->victim = b->target = 0;
+        b->homeX = b->x; b->homeY = b->y; b->homeZ = b->z; b->homeO = b->o;
+        // It is no longer part of the fight: creatures forget it and stop chasing it.
+        for (Entity& e : pool_) {
+            if (!e.used || e.objType != 3) continue;
+            uint8_t out = 0;
+            for (uint8_t i = 0; i < e.threatCount; ++i)
+                if (e.threat[i].who != b->guid) e.threat[out++] = e.threat[i];
+            e.threatCount = out;
+            if (e.victim == b->guid) { e.victim = e.target = 0; e.aiState = 0; }
+        }
+        emit(SimEvent::Message, b->guid, 0, 0, 2);
+    }
+    aiEvent(AiCommand, player_, b, 2);
+    return true;
 }
 
 // ---------------------------------------------------------------- resurrection
@@ -1181,8 +1519,19 @@ bool World::acceptQuest(uint32_t questId, uint32_t nowMs) {    if (!data_) retur
     e.id = questId;
     questLog_.push_back(e);
     emit(SimEvent::QuestProgress, player_ ? player_->guid : 0, questId, 0, 0);
+    aiEvent(AiQuestAccepted, player_, nullptr, 0, questId);
     (void)nowMs;
     return true;
+}
+
+bool World::abandonQuest(uint32_t questId) {
+    for (size_t i = 0; i < questLog_.size(); ++i)
+        if (questLog_[i].id == questId) {
+            questLog_.erase(questLog_.begin() + (long)i);
+            emit(SimEvent::QuestProgress, player_ ? player_->guid : 0, questId, 0, -1);
+            return true;
+        }
+    return false;
 }
 
 int World::questKillProgress(uint32_t questId) const {
@@ -1194,6 +1543,29 @@ int World::questKillProgress(uint32_t questId) const {
 bool World::questComplete(uint32_t questId) const {
     for (const QuestLogEntry& e : questLog_)
         if (e.id == questId) return e.complete;
+    return false;
+}
+
+bool World::questDone(uint32_t questId) const {
+    for (uint32_t id : completedQuests_)
+        if (id == questId) return true;
+    return false;
+}
+
+bool World::playerHasItem(uint32_t entry) const {
+    if (!entry || !data_) return false;
+    const CharacterProfile& p = profiles_[0];
+    for (uint32_t e : p.equipment) if (e == entry) return true;
+    for (uint64_t id : p.equipIds)
+        if (id) {
+            const ItemInstance* it = item(id);
+            if (it && it->used && it->entry == entry) return true;
+        }
+    for (uint64_t id : p.bagIds)
+        if (id) {
+            const ItemInstance* it = item(id);
+            if (it && it->used && it->entry == entry) return true;
+        }
     return false;
 }
 
@@ -1211,11 +1583,14 @@ bool World::turnInQuest(uint32_t questId, uint32_t nowMs) {
             break;
         }
     if (!found) return false;
+    if (std::find(completedQuests_.begin(), completedQuests_.end(), questId) == completedQuests_.end())
+        completedQuests_.push_back(questId);
     addXp(*player_, q->rewardXp, nowMs);
     if (q->rewardMoney) addMoneyToPlayer(q->rewardMoney, nowMs);
     for (int i = 0; i < 3; ++i)
         if (q->rewardItems[(size_t)i]) addItemToPlayer(q->rewardItems[(size_t)i], q->rewardCounts[(size_t)i] ? q->rewardCounts[(size_t)i] : 1, nowMs);
     emit(SimEvent::QuestComplete, player_->guid, questId, 0, 1);
+    aiEvent(AiQuestCompleted, player_, nullptr, 0, questId);
     return true;
 }
 
@@ -1234,6 +1609,8 @@ void World::syncProfileFromEntity(int index) {
     p.powerType = e->powerType;
     p.x = e->x; p.y = e->y; p.z = e->z; p.o = e->o;
     p.money = e->money;
+    if (index == 0 && zoneId_) p.zoneId = zoneId_;
+    if (index == 0) p.mapId = mapId_;
     p.used = true;
 }
 

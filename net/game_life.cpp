@@ -230,7 +230,7 @@ const char* GameSession::useVerb(const WorldObject& o) const {
     if (o.type == ObjType::GameObject) return objectAction(o).verb;
     if (o.type != ObjType::Unit) return nullptr;
     const bool ghost = life() == Life::Ghost;
-    if (o.dead()) return !ghost && (o.field(UF::UNIT_DYNAMIC_FLAGS) & 1) ? "Loot" : nullptr;
+    if (o.dead()) return !ghost && (o.field(UF::UNIT_DYNAMIC_FLAGS) & 1) ? "Loot" : !ghost && canSkin(o) ? skinVerb(o) : nullptr;
     uint32_t f = o.field(UF::UNIT_NPC_FLAGS);
     if (!f) return nullptr;
     if (factions.loaded() && (uint8_t)reactionOf(o) <= (uint8_t)Rank::Hostile) return nullptr;
@@ -320,6 +320,11 @@ std::string GameSession::interact(uint64_t guid, const float pos[3], uint32_t no
     float d = std::sqrt((p[0] - pos[0]) * (p[0] - pos[0]) + (p[1] - pos[1]) * (p[1] - pos[1]) +
                         (p[2] - pos[2]) * (p[2] - pos[2]));
     if (t->isUnitLike() && t->dead()) {
+        if (!(t->field(UF::UNIT_DYNAMIC_FLAGS) & 1) && canSkin(*t)) {
+            if (d > kLootRange) return "You are too far away";
+            skin(guid, nowMs);
+            return "";
+        }
         if (!(t->field(UF::UNIT_DYNAMIC_FLAGS) & 1)) return "Nothing to loot";
         if (d > kLootRange) return "You are too far away to loot that corpse";
         loot(guid, nowMs);

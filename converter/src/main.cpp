@@ -100,13 +100,13 @@ static void usage() {
         "  --ui-font-small F     TTF for the small text (default: the 3DS built-in font)\n"
         "  --ui-font-sizes S N L pixel sizes (default 9 12 16)\n"
         "  --ui-icon N           icon size in the atlas, 16..64 (default 40)\n"
-        "  --ui-map-width N      map picture width (default 384)\n"
+        "  --ui-map-width N      map picture width (default 1002, up to 1024)\n"
         "  --ui-no-maps / --ui-no-icons");
 }
 
 static bool pow2ok(int v) { return v >= 8 && v <= 1024 && (v & (v - 1)) == 0; }
 
-int main(int argc, char** argv) {
+int w3dCliMain(int argc, char** argv) {
     w3d::installCrashGuard();
     Options o;
     std::string info;
@@ -550,3 +550,7 @@ int main(int argc, char** argv) {
                 pack.totalBytes(W3D_ENTRY_TEXTURE) / 1024.0);
     return printPackInfo(o.out);
 }
+
+#ifndef W3D_CONV_NO_MAIN
+int main(int argc, char** argv) { return w3dCliMain(argc, argv); }
+#endif

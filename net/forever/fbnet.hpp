@@ -22,6 +22,7 @@ struct BnetConfig {
     std::string caFile;            // check the servers' certificates against this CA (empty: not checked)
     std::string email, password;
     uint32_t build = 70658;        // 1.60.1.<build>
+    Bytes authKey;            // optional 16-byte client build key for the world AUTH_SESSION digest
     std::string locale = "enUS";
     std::string platform = "Wn64";   // ClientBuild::Platform
     std::string arch = "x64", type = "WoW", platformType = "Win";

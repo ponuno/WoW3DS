@@ -184,14 +184,48 @@ int main() {
         CHECK(o.mode == PadOut::None && o.released == PadOut::Enemy && !o.clearTarget && !o.nextTarget,
               "old 3ds L+Y release: take the aimed unit, no clear, no next target");
     }
+    // WoWVita auto run, adapted: hold Y alone > 1 s on the New 3DS; any stick movement ends it
+    {
+        Pad pa;
+        PadOut ao;
+        for (int k = 0; k < 30; ++k) ao = press(pa, f, KEY_Y, 0);
+        CHECK(ao.dir == 0, "auto run: not before a second");
+        for (int k = 0; k < 4 && !ao.dir; ++k) ao = press(pa, f, KEY_Y, 0);
+        CHECK(ao.dir == MoveFlag::Forward && ao.faceYaw && !ao.walk, "auto run: hold Y toggles forward run");
+        ao = press(pa, f, KEY_Y, 0);
+        CHECK(ao.dir == MoveFlag::Forward && ao.faceYaw && !ao.walk, "auto run: keeps running with the stick centred");
+        ao = press(pa, f, 0, 0, 0.0f, 0.3f, 0, 0, false, 0.7f);
+        CHECK(ao.dir == MoveFlag::Forward && ao.walk, "auto run: stick movement ends it and walks");
+        ao = press(pa, f, 0, 0);
+        CHECK(ao.dir == 0, "auto run: stopped after the stick");
+        Pad pb;
+        for (int k = 0; k < 34; ++k) ao = press(pb, f, KEY_Y, 0);
+        CHECK(ao.dir == MoveFlag::Forward, "auto run: on again");
+        press(pb, f, 0, 0);   // release Y before holding it again
+        for (int k = 0; k < 34; ++k) ao = press(pb, f, KEY_Y, 0);
+        CHECK(ao.dir == 0, "auto run: hold Y again toggles it off");
+    }
+    {
+        Pad ps2;
+        PadConfig oc = c;
+        PadOut ao;
+        for (int k = 0; k < 34; ++k) ao = press(ps2, oc, KEY_SELECT, 0);
+        CHECK(ao.dir == MoveFlag::Forward && !ao.walk, "old 3ds auto run: hold SELECT");
+        ao = press(ps2, oc, 0, 0, 0.0f, 1.0f);
+        CHECK(ao.dir == MoveFlag::Forward && !ao.walk, "old 3ds auto run: stick movement ends it");
+        ao = press(ps2, oc, 0, 0);
+        CHECK(ao.dir == 0, "old 3ds auto run: stopped");
+    }
     // config round trip
     PadConfig w = f;
+    w.minimap = false;
     w.scheme = PadScheme::Old3DS; w.runThreshold = 0.3f; w.faceMovement = false; w.toggleModifiers = true; w.invertY = true;
     w.save("/tmp/w3d_pad_test.txt");
     PadConfig r;
     r.load("/tmp/w3d_pad_test.txt");
     CHECK(r.scheme == PadScheme::Old3DS && fabsf(r.runThreshold - 0.3f) < 1e-3f && !r.faceMovement && r.toggleModifiers &&
           r.invertY, "pad.txt round trip");
+    CHECK(!r.minimap, "minimap round trip");
     // 6.51: the doodad distance keys (defaults, round trip, out-of-range values ignored)
     {
         PadConfig d;

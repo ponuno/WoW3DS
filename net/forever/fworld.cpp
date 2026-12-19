@@ -1,8 +1,14 @@
 // fworld.cpp — see fworld.hpp
 #include "fworld.hpp"
 
-#include <chrono>
 #include <cstdio>
+#ifndef __3DS__
+#include <chrono>
+#endif
+
+#ifdef __3DS__
+#include "socket.hpp"
+#endif
 
 #include "fnet.hpp"
 #include "miniz.h"
@@ -26,7 +32,11 @@ const char* kClientHello = "WORLD OF WARCRAFT CONNECTION - CLIENT TO SERVER - V2
 constexpr uint32_t kMagicServer = 0x52565253, kMagicClient = 0x544E4C43;
 
 uint64_t nowMs() {
+#ifdef __3DS__
+    return w3n::nowMs();
+#else
     return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
 }
 void cat(Bytes& b, const uint8_t* p, size_t n) { b.insert(b.end(), p, p + n); }
 }  // namespace
@@ -106,59 +116,6 @@ void deriveInstanceKeys(const uint8_t sessionKey[40], uint64_t connectKey, const
     cat(e, kEncryptionKeySeed, 32);
     crypto::hmacSha512(sessionKey, 40, e, h);
     memcpy(encryptKey, h, 32);
-}
-
-bool readGuid(In& in, uint8_t out[16]) {
-    memset(out, 0, 16);
-    in.resetBits();
-    const uint32_t lo = in.u8(), hi = in.u8();
-    const uint32_t mask = lo | (hi << 8);
-    for (int i = 0; i < 16; ++i)
-        if (mask & (1u << i)) out[i] = in.u8();
-    return !in.bad && (mask & 0x8000);
-}
-void writeGuid(Out& o, const uint8_t g[16]) {
-    uint32_t mask = 0;
-    for (int i = 0; i < 16; ++i) if (g[i]) mask |= 1u << i;
-    o.u8((uint8_t)mask);
-    o.u8((uint8_t)(mask >> 8));
-    for (int i = 0; i < 16; ++i) if (g[i]) o.u8(g[i]);
-}
-
-void parseEnumCharacters(const Bytes& d, std::vector<EnumCharacter>& out, std::string& summary, uint8_t* firstGuid, uint32_t* count) {
-    In in(d);
-    const uint32_t flags = in.bits(8);
-    const bool hasMask = in.bit();
-    const bool forceSort = in.bit();
-    in.resetBits();
-    const uint32_t nChars = in.u32(), nRegion = in.u32();
-    const int32_t maxLevel = (int32_t)in.u32();
-    const uint32_t nRaces = in.u32(), nCond = in.u32(), nLimit = in.u32(), nWarband = in.u32();
-    uint32_t mask = hasMask ? in.u32() : 0;
-    char b[256];
-    snprintf(b, sizeof b, "flags 0x%02x (success %d)%s%s, %u characters, %u region-wide, max level %d, %u race unlocks, %u appearances, %u race limits, %u warband groups",
-             flags, (flags >> 7) & 1, hasMask ? (", class mask 0x" + std::to_string(mask)).c_str() : "", forceSort ? ", sorted" : "", nChars, nRegion,
-             maxLevel, nRaces, nCond, nLimit, nWarband);
-    summary = b;
-    if (in.bad || nChars > 64) { summary += " (layout differs from the retail one)"; return; }
-    if (count) *count = nChars;
-    if (nChars && firstGuid) {   // the list of characters opens with the first one's GUID
-        In g(d.data() + in.pos, d.size() - in.pos);
-        if (!readGuid(g, firstGuid)) memset(firstGuid, 0, 16);
-    }
-    // names: the printable runs after the counts (a guess until the Classic CharacterInfo layout is read)
-    size_t i = in.pos;
-    while (i < d.size() && out.size() < nChars) {
-        size_t j = i;
-        while (j < d.size() && ((d[j] >= 'A' && d[j] <= 'Z') || (d[j] >= 'a' && d[j] <= 'z') || d[j] >= 0x80)) ++j;
-        if (j - i >= 2 && j - i <= 24 && d[i] >= 'A' && d[i] <= 'Z') {
-            EnumCharacter c;
-            c.name.assign((const char*)d.data() + i, j - i);
-            c.note = "guessed from the bytes at " + std::to_string(i);
-            out.push_back(c);
-        }
-        i = j > i ? j : i + 1;
-    }
 }
 
 // ---------------------------------------------------------------- the connection
@@ -276,7 +233,9 @@ bool WorldProbe::run(const JoinInfo& join, int staySec, std::string& err) {
     uint32_t pingSerial = 0;
     uint64_t sessionSentAt = 0;
     uint8_t guid[16] = {};
-    bool haveGuid = false, enumSeen = false, creating = false, loginSent = false, waitRelist = false;
+    bool haveGuid = enterGuid.size() == 16;
+    if (haveGuid) memcpy(guid, enterGuid.data(), 16);
+    bool enumSeen = false, loginSent = false, waitRelist = false;
     std::unique_ptr<Impl> inst;   // the instance connection (after SMSG_CONNECT_TO)
     uint8_t instLocal[32] = {}, instEnc[32] = {}, instDigest[24] = {};
     uint64_t instKey = 0;
@@ -295,7 +254,39 @@ bool WorldProbe::run(const JoinInfo& join, int staySec, std::string& err) {
         stayFrom = loginAt;   // the watch starts now
         return w.send(op::CMSG_PLAYER_LOGIN, o.b, e);
     };
+    auto answerTimeSync = [&](Impl& conn, const WorldPacket& packet, std::string& e) -> bool {
+        if (packet.data.size() != 4) { e = "TIME_SYNC_REQUEST with " + std::to_string(packet.data.size()) + " bytes"; return false; }
+        In in(packet.data);
+        const uint32_t sequence = in.u32();
+        Out o;
+        o.u32(sequence);
+        o.u32((uint32_t)(nowMs() - conn.t0));   // ClientTime: connection ticks in ms
+        return conn.send(op::CMSG_TIME_SYNC_RESPONSE, o.b, e);
+    };
+    auto consumeUpdate = [&](const WorldPacket& packet) {
+        ++updatePackets_;
+        FUpdate update;
+        std::string updateErr;
+        if (!parseUpdateObject(packet.data, update, updateErr)) {
+            lastUpdateError_ = updateErr;
+            say("world: UPDATE_OBJECT decode failed: " + updateErr);
+            return;
+        }
+        lastUpdateError_.clear();
+        objectsSeen_ += update.objects.size();
+        valuesSeen_ += update.values.size();
+        size_t units = 0, gameObjects = 0;
+        for (const FObject& object : update.objects) {
+            if (object.objType == FOBJ_UNIT) { ++units; ++unitsSeen_; }
+            else if (object.objType == FOBJ_GAMEOBJECT) { ++gameObjects; ++gameObjectsSeen_; }
+        }
+        char b[240];
+        snprintf(b, sizeof b, "world: UPDATE_OBJECT: map %u, %zu objects (%zu units, %zu game objects), %zu values, %zu destroyed",
+                 update.map, update.objects.size(), units, gameObjects, update.values.size(), update.destroyed.size());
+        say(b);
+    };
     for (;;) {
+        if (networkCancelled()) { err = "cancelled"; break; }
         const uint64_t now = nowMs();
         if (stayFrom && now - stayFrom >= (uint64_t)staySec * 1000) break;
         if (now >= until + (uint64_t)staySec * 1000) { if (!gotChars_) err = "no character list within the time"; break; }
@@ -351,12 +342,20 @@ bool WorldProbe::run(const JoinInfo& join, int staySec, std::string& err) {
                     for (float& f : pos) { uint32_t u = in.u32(); memcpy(&f, &u, 4); }
                     if (!in.bad) {
                         enteredWorld_ = true;
+                        mapId_ = (uint32_t)map;
+                        memcpy(pos_, pos, sizeof pos_);
+                        orient_ = pos[3];
                         char b[160];
-                        snprintf(b, sizeof b, "world: SMSG_LOGIN_VERIFY_WORLD: map %d at (%.1f, %.1f, %.1f), facing %.2f", map, pos[0], pos[1], pos[2], pos[3]);
+                        snprintf(b, sizeof b, "world: SMSG_LOGIN_VERIFY_WORLD: map %d at (%.1f, %.1f, %.1f), facing %.2f", (int)map, pos[0], pos[1], pos[2], pos[3]);
                         say(b);
+                        if (stopAfterWorld) break;
                     }
                 } else if (q.opcode == op::SMSG_CHARACTER_LOGIN_FAILED) {
                     say("world: SMSG_CHARACTER_LOGIN_FAILED, reason " + std::to_string(q.data.empty() ? -1 : (int)q.data[0]));
+                } else if (q.opcode == op::SMSG_TIME_SYNC_REQUEST) {
+                    if (!answerTimeSync(*inst, q, err)) return false;
+                } else if (q.opcode == op::SMSG_UPDATE_OBJECT) {
+                    consumeUpdate(q);
                 }
             } else if (!qt) { say("world: instance connection ended: " + ierr); inst.reset(); }
         }
@@ -413,13 +412,12 @@ bool WorldProbe::run(const JoinInfo& join, int staySec, std::string& err) {
             std::string summary;
             chars_.clear();
             uint32_t nChars = 0;
-            bool guidOk = false;
-            uint8_t g0[16] = {};
-            parseEnumCharacters(p.data, chars_, summary, g0, &nChars);
-            for (int i = 0; i < 16; ++i) if (g0[i]) guidOk = true;
-            if (guidOk && !haveGuid) memcpy(guid, g0, 16);
-            gotChars_ = true;
+            const bool decoded = parseEnumCharacters(p.data, chars_, summary, nullptr, &nChars);
             say("world: ENUM_CHARACTERS_RESULT, " + std::to_string(p.data.size()) + " bytes: " + summary);
+            if (!decoded) { err = "could not decode the Classic 1.60 character list: " + summary; break; }
+            const bool guidOk = !chars_.empty();
+            if (guidOk && !haveGuid) memcpy(guid, chars_[0].guid, 16);
+            gotChars_ = true;
             if (!enumSeen) {
                 enumSeen = true;
                 if (nChars == 0 && !createName.empty()) {
@@ -438,7 +436,6 @@ bool WorldProbe::run(const JoinInfo& join, int staySec, std::string& err) {
                     o.raw(createName.data(), createName.size());
                     say("world: CMSG_CREATE_CHARACTER " + createName + " (race " + std::to_string(createRace) + ", class " + std::to_string(createClass) +
                         ", sex " + std::to_string(createSex) + ")");
-                    creating = true;
                     if (!w.send(op::CMSG_CREATE_CHARACTER, o.b, err)) return false;
                 } else {
                     if (nChars && enter) {
@@ -458,7 +455,6 @@ bool WorldProbe::run(const JoinInfo& join, int staySec, std::string& err) {
             uint8_t g[16];
             const bool gok = readGuid(in, g);
             say("world: SMSG_CREATE_CHAR code " + std::to_string(createResult_) + (createResult_ == 24 ? " (success)" : " (refused: see CHAR_CREATE_* / CHAR_NAME_* in SharedDefines.h)"));
-            creating = false;
             if (createResult_ == 24 && gok) {
                 memcpy(guid, g, 16);
                 haveGuid = true;
@@ -493,7 +489,7 @@ bool WorldProbe::run(const JoinInfo& join, int staySec, std::string& err) {
                     snprintf(b, sizeof b, "%u.%u.%u.%u", a0, a1, a2, a3);
                     addr = b;
                 } else if (type == 2) {
-                    uint8_t a[16];
+                    uint8_t a[16] = {};
                     in.raw(a, 16);
                     char b[64];
                     snprintf(b, sizeof b, "%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x:%02x%02x", a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
@@ -528,10 +524,18 @@ bool WorldProbe::run(const JoinInfo& join, int staySec, std::string& err) {
             for (float& f : pos) { uint32_t u = in.u32(); memcpy(&f, &u, 4); }
             if (!in.bad) {
                 enteredWorld_ = true;
+                mapId_ = (uint32_t)map;
+                memcpy(pos_, pos, sizeof pos_);
+                orient_ = pos[3];
                 char b[160];
-                snprintf(b, sizeof b, "world: SMSG_LOGIN_VERIFY_WORLD: map %d at (%.1f, %.1f, %.1f), facing %.2f", map, pos[0], pos[1], pos[2], pos[3]);
+                snprintf(b, sizeof b, "world: SMSG_LOGIN_VERIFY_WORLD: map %d at (%.1f, %.1f, %.1f), facing %.2f", (int)map, pos[0], pos[1], pos[2], pos[3]);
                 say(b);
+                if (stopAfterWorld) break;
             }
+        } else if (p.opcode == op::SMSG_TIME_SYNC_REQUEST) {
+            if (!answerTimeSync(w, p, err)) return false;
+        } else if (p.opcode == op::SMSG_UPDATE_OBJECT) {
+            consumeUpdate(p);
         }
         if (loginSent && p.opcode != op::SMSG_PONG) ++worldPackets;
     }

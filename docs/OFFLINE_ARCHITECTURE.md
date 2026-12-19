@@ -1,8 +1,8 @@
 # Offline World Core + Neural PartyBots — architecture
 
-Status: **M1–M7 implemented and tested on the PC; M8 (real New 3DS measurements) is pending
-hardware access.** Online mode is untouched: the new code only runs after the main menu's *Offline*
-button, and every shared file keeps its online behaviour.
+Status: **M1–M7, P6 and P7.2 implemented and tested on the PC; M8 (real New 3DS measurements)
+is pending hardware access.** Online mode is untouched: the new code only runs after the main
+menu's *Offline* button, and every shared file keeps its online behaviour.
 
 This document is the Phase 0 deliverable: it traces the existing packet/state flow, states the exact
 integration boundary, inventories the server-side rules that a 1.12.1 realm normally owns, reviews the
@@ -186,9 +186,13 @@ rendering, input or assets.
 
 | File | Responsibility |
 |---|---|
-| `net/offline/offline_core.hpp` | immutable data types, entity/aura/cooldown structs, `World` API, events |
+| `net/offline/offline_core.hpp` | immutable data types, entity/aura/cooldown structs, `World` API, events, item/loot/quest structures |
 | `net/offline/offline_data.hpp/.cpp` | `.w3do` loader + referential-integrity validation + built-in sample |
 | `net/offline/offline_world.cpp` | combat, threat, auras, creature AI, spawn/respawn, loot, XP, quests |
+| `net/offline/offline_items.cpp` | item registry, equipment and stat recalculation, level sync, loot rules |
+| `net/offline/offline_commands.cpp` | `/p` commands, companion management, deterministic TinyChat |
+| `net/offline/party_lang.cpp` | P7.2 language package loader, Q15 Pure GRU inference, golden self-test |
+| `net/offline/party_brain.cpp` | P7.2 command parser, grounded answers, memory, LM prompt construction |
 | `net/offline/offline_bots.hpp/.cpp` | Party Director, 24-feature contract, 8 legal actions, Utility AI |
 | `net/offline/offline_nn.hpp/.cpp` | `W3NN` model loading, INT8 fixed-point inference, fallback |
 | `net/offline/offline_server.hpp/.cpp` | local account, character list, all SMSG/CMSG translation |
@@ -359,6 +363,8 @@ sdmc:/3ds/w3dproto/
   offline_sample.w3do     optional sample pack (fallback)
   offline/profile.w3d     the local save (created on first run)
   offline/party.w3nn      optional trained policy (deterministic AI if absent)
+  offline/party.w3gr      optional recurrent policy (W3NN/Utility AI if absent)
+  offline profile.aimem/.rel/.per   Companion AI memory, relationships and personality sidecars
   offline_trace.txt       debug trace of the offline steps (created when Offline is used)
 ```
 
@@ -378,13 +384,34 @@ objects (creatures, corpses, items), movement input, melee and the listed spells
 death/ghost/reclaim, loot/money/items, XP/levels, four companions with the listed commands,
 persistence, optional neural policy with deterministic fallback, autosave and backup recovery.
 
-Missing (explicitly out of scope for this milestone): quest UI turn-in/dialog packets (data model and
-kill progress exist), vendors/trainers/bank/mail/auction/trade offline, professions, talents, pets,
-flight paths, transports, dungeons/raids (the packs can be loaded, but instance rules, doors and
-scripts are not simulated), battlegrounds/PvP, line of sight/vertical collision for spells, creature
-pathfinding around geometry, AoE/CC spell fidelity, full stat/armour/resistance model, resting/inn,
-durability, item random properties/enchants, server-side anti-cheat, multiple concurrent zones and
-dynamic spawn grids beyond the loaded pack.
+P6 additions: persistent item instances with one owner, class/level/proficiency-validated
+equipment and derived combat stats, companion level synchronisation and class spell kits,
+configurable loot economy with three distribution modes and rare protection, companion
+management (`/p give|take|equip|unequip|auto|role|stats|gear|bag`), group commands with
+acknowledgements, deterministic TinyChat, one complete quest giver -> objectives -> turn-in loop
+through the real quest packets and quest-log update fields, a provisioner vendor with buy/sell,
+save v2 with v1 migration, and a compact companion panel in Social > Group (offline).
+
+P7.2 additions: English natural-language party chat through a deterministic command engine
+(never the neural model), grounded answers from live game state, explicit bounded per-companion
+memory, four personality profiles, one shared 0.2M Pure GRU packaged as `party_en.w3lang`
+(Q15, CRC, golden vectors), parity-safe positional embeddings in C, and a deterministic template
+fallback when the package is absent. See `docs/OFFLINE_P7_2_DESIGN.md` and
+`docs/OFFLINE_P7_2_BAKEOFF.md`.
+
+Companion AI 2.0 additions (W3GR, movement, personality/relationships, emotions/emotes, long-term
+memory, dialogue scheduling and the World event bus) are described in
+`docs/OFFLINE_AI_2_DESIGN.md`. W3NN v1 and the deterministic Utility AI remain the fallbacks, and
+the online path is untouched.
+
+Still missing (explicitly out of scope): full quest chains/gossip trees, per-NPC vendor
+inventories/restock, trainers/bank/mail/auction/trade offline, professions, manual talent trees,
+pets, flight paths, transports, dungeons/raids (the packs can be loaded, but instance rules, doors
+and scripts are not simulated), battlegrounds/PvP, line of sight/vertical collision for spells,
+creature pathfinding around geometry, AoE/CC spell fidelity, full stat/armour/resistance model,
+resting/inn, durability loss, item random properties/enchants/set bonuses, ranged auto-shot,
+server-side anti-cheat, multiple concurrent zones and dynamic spawn grids beyond the loaded pack.
+See `docs/OFFLINE_P6_DESIGN.md` for the P6 design and its deliberate gaps.
 
 ---
 
@@ -399,6 +426,8 @@ dynamic spawn grids beyond the loaded pack.
 | M5 Cooperative combat | done | kobold camp encounter, tank/healer/DPS, no avoidable wipe |
 | M6 Neural party | done (no advantage shown) | INT8 model, 99.2 % imitation, legal mask, fallback |
 | M7 Persistence | done | save/load/migration guard/backup recovery |
+| P6 Party, items, loot, loop | done | 164 PC checks: level sync, item ownership/equipment, loot rate/protection, commands, v1 migration, quest+vendor loop, proximity aggro |
+| P7.2 Conversational AI | done on PC; hardware pending | B-D124 Pure GRU, Q15 433 KB package, 192 PC checks, 100% held-out intent set, C golden parity 1e-5 |
 | M8 Hardware validation | **pending** | needs a New 3DS: CPU, RAM, FPS, stability |
 
 PC reference numbers (MSYS2 GCC 16, -O2, 3.9 GHz desktop — *not* a 3DS measurement):

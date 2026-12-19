@@ -473,7 +473,7 @@ struct UiOptions {
     int iconSize = 40;               // icon picture size in the atlas (cells are 2 px larger)
     int normalPx = 12, largePx = 16, smallPx = 9;
     bool maps = true, icons = true;
-    int mapWidth = 384;              // map pictures: mapWidth x mapWidth*2/3
+    int mapWidth = 1002;             // map pictures: mapWidth x mapWidth*2/3 (full resolution for the minimap)
     // UI stage 11: the user's own copy of the ConsolePort addon (github.com/seblindfors/ConsolePort, Artistic License 2.0):
     // skin lines with "CP:" paths take its pictures (round crossbar buttons, the targeting icons, button glyphs, the
     // experience bar's overlay). Empty: "ConsolePort" next to the program / the working folder, if there is one.

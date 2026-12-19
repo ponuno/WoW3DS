@@ -100,6 +100,7 @@ public:
         Pet,       // UI stage 13: the pet's bar, mood, auto-cast, rename, feeding
         Stable,    // UI stage 13: the stable master (hunters)
         Roll,      // 6.88: a group loot roll (Need / Greed / Pass)
+        Book,      // WoWVita: a book, letter or plaque being read
     };
     Panel panel(const w3n::GameSession& g) const;   // what the centre area shows now
     Tab tab() const { return tab_; }
@@ -126,7 +127,7 @@ public:
         Pin, SubView, TargetUnit, CancelCast, ConfirmYes, ConfirmNo, TrackQuest, SpellPick,
         MapMode, MapZoom, MapTap, MapUnits, MapQuests, ChatChannel, ChatWrite, ChatScroll, ChatPhrases, PhrasePick,
         TalentTree, TalentPick, TalentLearn,
-        SkillPick, SkillHeader, SkillAbandon,   // 6.19: the skills page
+        SkillPick, SkillHeader, SkillAbandon, TalentWipe,   // 6.19: the skills page; WoWVita: trainer talent reset confirm
         SocialPick, FriendAdd, FriendRemove, IgnoreAdd, IgnoreRemove, Whisper, GroupInvite, GroupLeave, GroupKick,
         GroupPromote, GuildRefresh, GuildAccept, GuildDecline,
         BankPick, BankDeposit, BankWithdraw, BankBuySlot, BankClose, BankMode,
@@ -148,12 +149,14 @@ public:
         PetRename, PetDismiss, PetSendAway, PetFeed, PetFeedPick,
         StablePick, StableStable, StableUnstable, StableBuy, StableClose,
         // 6.38: the profession window (Spells tab, Craft)
-        CraftSkill, CraftPick, CraftMake, CraftAll, CraftStop, CraftItem,
+        MoveItem, MoveTo, CraftSkill, CraftChips, CraftPick, CraftMake, CraftAll, CraftStop, CraftItem,
         CraftHaveMats,   // 6.90: the "have materials" filter
         RollVote,    // 6.88: arg = kRollPass / kRollNeed / kRollGreed for the first roll waiting
         ItemCard,    // 6.91: arg = item entry: the item's mini window over whatever is open
         CardClose,   // 6.91: a tap anywhere closes it
         CardLink,    // 6.94: the card's "To chat": the chat keyboard opens with the item's link at the start of the message
+        ReadItem, BookNext, BookPrev, BookClose,   // WoWVita: reading
+        CompanionCmd,   // P6-E: arg 0 stats, 1 gear, 2 bag, 3 auto-equip toggle, 4 role cycle (offline party)
     };
     // A tap region of the last draw (pixels). Long press shows info (kind 1 item entry / inventory index, 2 spell,
     // 3 aura spell); drag carries a spell (dragKind 1) or an item entry (2) to a hotbar slot.
@@ -164,6 +167,7 @@ public:
         uint8_t infoKind = 0, dragKind = 0;   // info: 1 item entry, 2 spell, 3 aura, 4 a carried item (guid)
         uint32_t infoId = 0, dragId = 0;
         uint64_t guid = 0;
+        bool back = false;   // WoWVita: a "Back" button (the pad's cancel presses it)
         int cx() const { return x + w / 2; }
         int cy() const { return y + h / 2; }
     };
@@ -286,6 +290,9 @@ private:
     void drawSocial(w3n::GameSession& g, const Input& in);
     void drawSettings(const Input& in);
     void drawDeath(w3n::GameSession& g, const Input& in);
+    void drawBook(w3n::GameSession& g, const Input& in);   // WoWVita: reading
+    int bookLine_ = 0;                                     // the first line shown of the page
+    uint32_t bookPage_ = 0;
     void drawLoot(w3n::GameSession& g);
     void drawRoll(w3n::GameSession& g, const Input& in);   // 6.88
     void drawGossip(w3n::GameSession& g);
@@ -336,7 +343,9 @@ private:
     bool bindArmed_ = false;          // the next hotbar press binds bindWhat_ (Empty = clear the slot)
     ActionSlot bindWhat_;
     // 7.16: "Use" on an item that goes on another one (a lure, a weapon oil): the picker of the items it fits
+    bool moveOpen_ = false;   // the Bags page asks which bag the selected item goes to
     bool useOnPick_ = false;
+    uint32_t useOnSpell_ = 0;   // the picker is for this spell-book spell (Disenchant), not for an item's use
     w3n::InvItem useOnFrom_;
     int shownSet_ = 0;                // the hotbar set on the bars (PadOut::set of both schemes)
     uint64_t aim_ = 0, lastHostile_ = 0;
@@ -383,6 +392,7 @@ private:
     int chatChannel_ = 0, chatScroll_ = 0;
     bool phrases_ = false;
     int mapMode_ = 0, mapZoom_ = 1;   // mapMode_: 0 our zone, 1 our continent, 2 the world, 3 the picked zone / continent (mapPick*_)
+    uint32_t mapSeen_ = 0xFFFFFFFFu;   // the map the Map tab showed last (a map change resets the view to our zone)
     uint32_t mapPickMap_ = 0, mapPickArea_ = 0;   // 6.69: what a tap on the world / continent picture chose
     float mapCu_ = 0.5f, mapCv_ = 0.5f;           // the centre of the shown part (0..1 of the picture) once the stylus has moved it
     bool mapPanned_ = false;
@@ -395,6 +405,7 @@ private:
     uint32_t skillSel_ = 0;          // 6.19: the selected skill line; skillFolded_: bit per category (5..11) folded away
     uint32_t skillFolded_ = 0;
     // 6.38: the profession window - the chosen skill line and recipe, the pieces still to make, the item picker of an enchant
+    int craftChipOff_ = 0;   // the first profession chip shown (more than five professions: arrows)
     uint32_t craftSkill_ = 0, craftSel_ = 0, craftCastMs_ = 0, craftLastMs_ = 0;
     int craftLeft_ = 0;
     bool craftPick_ = false;
@@ -403,6 +414,7 @@ private:
     // confirmation dialog
     std::string confirmText_;
     Act confirmAct_ = Act::ClosePanel;
+    uint64_t wipeAsked_ = 0;   // WoWVita: the trainer whose talent reset we already asked about
     int confirmArg_ = 0;
     Panel confirmReturn_ = Panel::Tabs;
     bool confirmed_ = false;           // doAction runs the confirmed action (no second question)

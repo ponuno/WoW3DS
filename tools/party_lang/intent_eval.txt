@@ -1,0 +1,62 @@
+# Held-out command paraphrases for the C++ intent parser. Format: phrase|intent
+# Intents use the PartyIntent names (lowercase, no PartyIntent:: prefix).
+Brom, follow me|follow
+come with me, Elara|follow
+stay close, Mira|follow
+move with me, Rik|follow
+Brom, hold this spot|stay
+wait here, Elara|stay
+do not move, Mira|stay
+stay put, Rik|stay
+Brom, grab that mob|assist
+Elara, help me|assist
+Mira, take that|assist
+Rik, on that target|assist
+Brom, focus the wolf|focus
+Mira, focus the caster|focus
+Brom, tank the add|tank
+Elara, top me off|healme
+keep me alive, Elara|healme
+heal me|healme
+Mira, hold dps|holddps
+Rik, ease off|holddps
+Mira, release|release
+Rik, go all out|release
+everyone, gather up|regroup
+regroup|regroup
+Elara, get ready|prepare
+everyone, ready up|prepare
+Brom, go passive|passive
+Mira, passive|passive
+Brom, go defensive|defensive
+Rik, defensive|defensive
+Brom, go aggressive|aggressive
+Mira, aggressive|aggressive
+everyone, get back|retreat
+Brom, fall back|retreat
+Rik, hand over the shinies|givejunk
+Brom, clear your bags|givejunk
+Mira, turn on auto equip|autoon
+Brom, auto toggle|autotoggle
+Brom, switch to healer|rolehealer
+Elara, heal from now on|rolehealer
+use smart loot|lootsmart
+loot mode smart|lootsmart
+Mira, how's your mana?|statusmana
+Elara, mana check|statusmana
+Brom, how is your health?|statushealth
+Mira, are you hurt?|statushealth
+Rik, show your gear|statusgear
+Brom, what are you wearing?|statusgear
+Rik, what's in your bag?|statusbag
+Mira, show your bag|statusbag
+Mira, why aren't you attacking?|explainattack
+Rik, why no damage?|explainattack
+Elara, are you ready?|ready
+Brom, ready to go?|ready
+Mira, good morning|greet
+hello Elara|greet
+thanks, Elara|thanks
+good save, Brom|thanks
+Mira, tell me a joke|joke
+Rik, say something funny|joke

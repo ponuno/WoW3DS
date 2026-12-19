@@ -1,6 +1,12 @@
-// w3dgui.exe — one window for every converter run (stage 5.22, laid out again in 5.35h): everything is written to ONE
-// folder that is copied to sdmc:/3ds/w3dproto/. It only starts w3dconv.exe (next to it) once per step and shows its
-// output; the logic of the steps is in gui_core.h.
+// w3dgui.exe — standalone converter window for every converter run (stage 5.22, laid out again in 5.35h, standalone
+// since the converter is one executable): everything is written to ONE folder that is copied to sdmc:/3ds/w3dproto/.
+// The window contains all conversion logic itself (w3dcore + the w3dconv / w3docc entry points): one step is run by
+// starting this same executable again with hidden internal arguments, so only this one .exe is needed; the logic of
+// the steps is in gui_core.h.
+//
+// The window is deliberately simple: pick the client's Data folder and an output folder, press Start. Everything is
+// converted in one run (all maps, dungeons, raids, interface, sound, models, creatures, players, ships, game objects
+// and horizon meshes); the client's language and all converter options are detected automatically.
 //
 // 5.35h: the window takes the converter's output from a shared buffer on a timer. It used to post one window message per
 // line: an "Everything" run prints ~40 000 lines, the burst at the end (checking the packs) overflowed the thread's message
@@ -30,12 +36,11 @@
 namespace {
 
 enum {
-    ID_DATA = 100, ID_DATA_BROWSE, ID_OUT, ID_OUT_BROWSE, ID_MAP, ID_RADIO_WORLD, ID_RADIO_REGION, ID_TX0, ID_TY0, ID_TX1, ID_TY1,
-    ID_PACKWORLD, ID_CREATURES, ID_PLAYERS, ID_ITEMS, ID_TRANSPORTS, ID_GAMEOBJECTS, ID_DUNGEONS, ID_UI, ID_SOUND, ID_QUALITY, ID_LOCALE,
-    ID_LOCALE_INFO, ID_LOCALE_CLIENT,
-    ID_EXTRA, ID_MODE_ALL, ID_MODE_SEL, ID_START, ID_CANCEL, ID_OPEN, ID_LOG, ID_STATUS, ID_STAGE, ID_PROGRESS, ID_LAB_TILES, ID_PVS, ID_HLOD
+    ID_DATA = 100, ID_DATA_BROWSE, ID_OUT, ID_OUT_BROWSE, ID_START, ID_CANCEL, ID_OPEN, ID_LOG, ID_STATUS, ID_STAGE,
+    ID_LOCALE, ID_LAB_DATA_TITLE, ID_LAB_DATA_HINT, ID_LAB_OUT_TITLE, ID_LAB_OUT_HINT, ID_LAB_PRESET_TITLE,
+    ID_BULLET1, ID_BULLET2, ID_BULLET3
 };
-// 7.14: the game languages of the DBC text columns (the GUI writes --locale).
+// 7.14: the game languages of the DBC text columns (the converter gets --locale).
 const wchar_t* const kLocaleLabels[] = {L"English (enUS)", L"English UK (enGB)", L"Korean (koKR)", L"French (frFR)", L"German (deDE)",
                                         L"Chinese (zhCN)", L"Taiwanese (zhTW)", L"Spanish (esES)", L"Mexican Spanish (esMX)", L"Russian (ruRU)"};
 const char* const kLocaleCodes[] = {"enUS", "enGB", "koKR", "frFR", "deDE", "zhCN", "zhTW", "esES", "esMX", "ruRU"};
@@ -44,9 +49,13 @@ int localeIndex(const std::string& code) {
     for (int i = 0; i < kLocaleCount; ++i) if (code == kLocaleCodes[i]) return i;
     return 0;
 }
+std::wstring widen(const std::string& s);
+std::wstring localeLabel(const std::string& code) {
+    const int i = localeIndex(code);
+    return i >= 0 ? kLocaleLabels[i] : widen(code);
+}
 // 7.16: the client's own language, so the user does not have to know the four-letter code. WTF\Config.wtf has
 // `SET locale "enUS"` (deDE, frFR, ruRU ...); Data\<code>\ folders show the other languages the client carries.
-std::wstring widen(const std::string& s);
 bool dirExists(const std::wstring& p);
 std::string canonicalLocale(const std::string& code) {
     if (code.size() != 4) return "";
@@ -93,27 +102,40 @@ std::string clientLocaleFromConfig(const std::string& dataDir) {
     }
     return "";
 }
-constexpr UINT_PTR kTimer = 1, kLangTimer = 2;
+constexpr UINT_PTR kTimer = 1, kLangTimer = 2, kAnimTimer = 3;
 constexpr size_t kLogLines = 600;   // lines kept in the window (the whole log is in log_*.txt)
 
+// ---- look of the window
+constexpr int kW = 720, kH = 656;   // client size
+constexpr int kM = 24;              // outer margin
+constexpr int kCardW = kW - 2 * kM;
+constexpr int kEditY1 = 140, kEditY2 = 236, kEditH = 32;
+constexpr int kProgressY = 456, kProgressH = 10;
+const COLORREF kBg = RGB(244, 246, 250);
+const COLORREF kCardBorder = RGB(220, 227, 238);
+const COLORREF kText = RGB(15, 23, 42);
+const COLORREF kMuted = RGB(100, 116, 139);
+const COLORREF kSecondaryText = RGB(51, 65, 85);
+const COLORREF kAccent = RGB(47, 107, 222);
+const COLORREF kAccentPressed = RGB(30, 77, 167);
+const COLORREF kAccentDisabled = RGB(167, 187, 226);
+const COLORREF kEditBorder = RGB(203, 213, 225);
+const COLORREF kTrack = RGB(226, 232, 240);
+
 HWND g_wnd = nullptr;
-HFONT g_font = nullptr, g_bold = nullptr, g_mono = nullptr;
+HFONT g_font = nullptr, g_bold = nullptr, g_small = nullptr, g_title = nullptr, g_sub = nullptr, g_mono = nullptr;
+HBRUSH g_bgBrush = nullptr, g_whiteBrush = nullptr;
 HANDLE g_thread = nullptr;
 volatile LONG g_cancel = 0;
 CRITICAL_SECTION g_cs;
-HANDLE g_child = nullptr;   // the running w3dconv, for Cancel
-std::wstring g_exeDir;
-// 7.16: the combo holds only the languages the client really has, in this order (normally all ten before the scan).
+HANDLE g_child = nullptr;   // the running converter step, for Cancel
+std::wstring g_exeDir, g_selfPath;   // directory of this .exe, full path of this .exe (standalone child runs)
 std::vector<std::string> g_localeItems;
 std::string g_scannedData;
-bool g_scanSelectClient = true;   // the startup scan: first run / old settings take the client's language
-int comboIndex(const std::string& code) {
-    for (size_t i = 0; i < g_localeItems.size(); ++i) if (g_localeItems[i] == code) return (int)i;
-    return -1;
-}
-std::string comboCode(int index) {
-    return index >= 0 && (size_t)index < g_localeItems.size() ? g_localeItems[(size_t)index] : std::string("enUS");
-}
+std::string g_locale = "enUS";
+bool g_scanSelectClient = true;
+bool g_running = false;
+int g_outcome = 0;          // 0 none / running, 1 done, 2 errors, 3 cancelled
 
 // shared with the worker thread (under g_cs)
 std::deque<std::wstring> g_lines;
@@ -147,61 +169,44 @@ std::wstring getText(int id) {
     return w;
 }
 void setText(int id, const std::wstring& s) { SetWindowTextW(GetDlgItem(g_wnd, id), s.c_str()); }
-bool checked(int id) { return SendDlgItemMessageW(g_wnd, id, BM_GETCHECK, 0, 0) == BST_CHECKED; }
-void setChecked(int id, bool on) { SendDlgItemMessageW(g_wnd, id, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); }
-int getInt(int id, int def) {
-    std::wstring t = getText(id);
-    return t.empty() ? def : _wtoi(t.c_str());
+void updateLangLabel() {
+    setText(ID_LOCALE, L"Language: " + localeLabel(g_locale) + L"  \u25BE");
 }
 
 std::wstring settingsPath() { return g_exeDir + L"w3dgui.ini"; }
 
-w3gui::Settings readUi() {
+// The window has no conversion options: every run converts everything with the settings that suit the 3DS best.
+w3gui::Settings buildSettings() {
     w3gui::Settings s;
     s.data = narrow(getText(ID_DATA));
     s.out = narrow(getText(ID_OUT));
-    s.map = narrow(getText(ID_MAP));
-    s.world = checked(ID_RADIO_WORLD);
-    s.tx0 = getInt(ID_TX0, 30); s.ty0 = getInt(ID_TY0, 46); s.tx1 = getInt(ID_TX1, 34); s.ty1 = getInt(ID_TY1, 50);
-    s.packWorld = checked(ID_PACKWORLD);
-    s.creatures = checked(ID_CREATURES); s.players = checked(ID_PLAYERS); s.items = checked(ID_ITEMS);
-    s.transports = checked(ID_TRANSPORTS); s.gameobjects = checked(ID_GAMEOBJECTS); s.dungeons = checked(ID_DUNGEONS); s.ui = checked(ID_UI); s.sound = checked(ID_SOUND);
-    s.everything = checked(ID_MODE_ALL);
-    s.pvs = false;   // 6.97: the PVS option is gone from the GUI (it hardly helped)
-    s.hlod = checked(ID_HLOD);
-    s.quality = (int)SendDlgItemMessageW(g_wnd, ID_QUALITY, CB_GETCURSEL, 0, 0);
-    if (s.quality < 0) s.quality = 0;
-    int loc = (int)SendDlgItemMessageW(g_wnd, ID_LOCALE, CB_GETCURSEL, 0, 0);
-    s.locale = comboCode(loc);
-    s.extra = narrow(getText(ID_EXTRA));
+    s.locale = g_locale;
+    s.everything = true;
+    s.packWorld = true;
+    s.creatures = s.players = s.items = s.transports = true;
+    s.gameobjects = true;
+    s.dungeons = true;
+    s.ui = s.sound = true;
+    s.hlod = true;
+    s.pvs = false;
+    s.quality = 0;   // fast textures (the best choice on a 3DS)
     return s;
 }
 
 void writeUi(const w3gui::Settings& s) {
     setText(ID_DATA, widen(s.data));
     setText(ID_OUT, widen(s.out));
-    setText(ID_MAP, widen(s.map));
-    setChecked(ID_RADIO_WORLD, s.world);
-    setChecked(ID_RADIO_REGION, !s.world);
-    setText(ID_TX0, std::to_wstring(s.tx0)); setText(ID_TY0, std::to_wstring(s.ty0));
-    setText(ID_TX1, std::to_wstring(s.tx1)); setText(ID_TY1, std::to_wstring(s.ty1));
-    setChecked(ID_PACKWORLD, s.packWorld);
-    setChecked(ID_CREATURES, s.creatures); setChecked(ID_PLAYERS, s.players); setChecked(ID_ITEMS, s.items);
-    setChecked(ID_TRANSPORTS, s.transports); setChecked(ID_GAMEOBJECTS, s.gameobjects); setChecked(ID_DUNGEONS, s.dungeons); setChecked(ID_UI, s.ui); setChecked(ID_SOUND, s.sound);
-    setChecked(ID_MODE_ALL, s.everything);
-    setChecked(ID_MODE_SEL, !s.everything);
-    setChecked(ID_HLOD, s.hlod);
-    SendDlgItemMessageW(g_wnd, ID_QUALITY, CB_SETCURSEL, (WPARAM)s.quality, 0);
-    int li = comboIndex(s.locale);
-    if (li < 0) li = comboIndex("enUS");
-    SendDlgItemMessageW(g_wnd, ID_LOCALE, CB_SETCURSEL, (WPARAM)(li < 0 ? 0 : li), 0);
-    setText(ID_EXTRA, widen(s.extra));
+    std::string loc = canonicalLocale(s.locale);
+    g_locale = loc.empty() ? "enUS" : loc;
+    g_localeItems.assign(kLocaleCodes, kLocaleCodes + kLocaleCount);
+    updateLangLabel();
+    if (HWND b = GetDlgItem(g_wnd, ID_LOCALE)) InvalidateRect(b, nullptr, FALSE);
 }
 
-// 7.16: the "Check available languages" button. It runs `w3dconv --list-locales`, which reads the client's DBC text
-// columns and Data\<code>\ folders, then rebuilds the combo with ONLY those languages. The client's own
-// WTF\Config.wtf language is selected when it is in the list.
-bool runCapture(const std::wstring& exe, const std::wstring& args, std::string& out) {
+// 7.16: reads the client's language through the converter's --list-locales, which checks the client's DBC text columns
+// and Data\<code>\ folders. Only a language that the client really carries is selected; the client's WTF\Config.wtf
+// language is preferred when it is available.
+bool runCapture(const std::wstring& args, std::string& out) {
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 1 << 16)) return false;
@@ -213,8 +218,10 @@ bool runCapture(const std::wstring& exe, const std::wstring& args, std::string& 
     si.hStdOutput = si.hStdError = wr;
     si.hStdInput = nul;
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + exe + L"\" " + args;
-    const BOOL ok = CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_exeDir.c_str(), &si, &pi);
+    std::wstring cmd = L"\"" + g_selfPath + L"\" --w3d-internal-cli " + args;
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    const BOOL ok = CreateProcessW(g_selfPath.c_str(), buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, g_exeDir.c_str(), &si, &pi);
     CloseHandle(wr);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (!ok) { CloseHandle(rd); return false; }
@@ -246,31 +253,18 @@ bool runCapture(const std::wstring& exe, const std::wstring& args, std::string& 
     return true;
 }
 
-void fillLocaleCombo(const std::vector<std::string>& codes, const std::string& want) {
-    SendDlgItemMessageW(g_wnd, ID_LOCALE, CB_RESETCONTENT, 0, 0);
-    g_localeItems = codes;
-    for (const std::string& code : codes) {
-        const int i = localeIndex(code);
-        SendDlgItemMessageW(g_wnd, ID_LOCALE, CB_ADDSTRING, 0, (LPARAM)kLocaleLabels[i]);
-    }
-    int sel = comboIndex(want);
-    if (sel < 0) sel = comboIndex("enUS");
-    if (sel < 0 && !codes.empty()) sel = 0;
-    SendDlgItemMessageW(g_wnd, ID_LOCALE, CB_SETCURSEL, (WPARAM)sel, 0);
-}
-
 void scanAvailableLanguages(bool selectClient, bool force = false) {
     std::string data = narrow(getText(ID_DATA));
     while (data.size() > 1 && (data.back() == '\\' || data.back() == '/')) data.pop_back();
     if (!force && data == g_scannedData) return;
     g_scannedData = data;
     if (data.empty()) {
-        setText(ID_LOCALE_INFO, L"Available languages: -");
+        updateLangLabel();
         return;
     }
     HCURSOR old = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
     std::string raw;
-    runCapture(g_exeDir + L"w3dconv.exe", L"--data \"" + widen(data) + L"\" --list-locales", raw);
+    runCapture(L"--data \"" + widen(data) + L"\" --list-locales", raw);
     SetCursor(old);
     std::vector<std::string> found;
     size_t at = 0;
@@ -285,25 +279,27 @@ void scanAvailableLanguages(bool selectClient, bool force = false) {
         if (!code.empty() && std::find(found.begin(), found.end(), code) == found.end()) found.push_back(code);
     }
     if (found.empty()) {
-        setText(ID_LOCALE_INFO, L"Available languages: could not read the client");
-        return;   // keep the full list, the user can still try a language
+        if (g_localeItems.empty()) g_localeItems.assign(kLocaleCodes, kLocaleCodes + kLocaleCount);
+        updateLangLabel();   // keep the current/default language
+        return;
     }
     std::vector<std::string> ordered;
     for (int i = 0; i < kLocaleCount; ++i)
         if (std::find(found.begin(), found.end(), kLocaleCodes[i]) != found.end()) ordered.push_back(kLocaleCodes[i]);
-    const std::string current = comboCode((int)SendDlgItemMessageW(g_wnd, ID_LOCALE, CB_GETCURSEL, 0, 0));
     const std::string client = clientLocaleFromConfig(data);
-    fillLocaleCombo(ordered, selectClient && !client.empty() ? client : current);
-    std::wstring info = L"Available languages: ";
-    for (size_t i = 0; i < ordered.size(); ++i) {
-        if (i) info += L", ";
-        info += widen(ordered[i]);
+    std::string want = selectClient && !client.empty() ? client : g_locale;
+    if (std::find(ordered.begin(), ordered.end(), want) == ordered.end()) {
+        if (std::find(ordered.begin(), ordered.end(), "enUS") != ordered.end()) want = "enUS";
+        else want = ordered.front();
     }
-    setText(ID_LOCALE_INFO, info);
+    g_locale = want;
+    g_localeItems = ordered;
+    updateLangLabel();
+    if (HWND b = GetDlgItem(g_wnd, ID_LOCALE)) InvalidateRect(b, nullptr, FALSE);
 }
 
 void saveSettings() {
-    std::string text = w3gui::serialize(readUi());
+    std::string text = w3gui::serialize(buildSettings());
     HANDLE f = CreateFileW(settingsPath().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
     DWORD n;
@@ -311,9 +307,8 @@ void saveSettings() {
     CloseHandle(f);
 }
 
-w3gui::Settings loadSettings(bool* found = nullptr, bool* localeSaved = nullptr) {
+w3gui::Settings loadSettings(bool* found = nullptr) {
     if (found) *found = false;
-    if (localeSaved) *localeSaved = false;
     HANDLE f = CreateFileW(settingsPath().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {   // first start: "Everything" is what most people want
         w3gui::Settings s;
@@ -326,9 +321,6 @@ w3gui::Settings loadSettings(bool* found = nullptr, bool* localeSaved = nullptr)
     ReadFile(f, &text[0], (DWORD)text.size(), &n, nullptr);
     CloseHandle(f);
     text.resize(n);
-    // 7.16: a settings file from before the language picker has no "locale=" line - take the client's language once,
-    // then keep whatever the user chooses.
-    if (localeSaved) *localeSaved = text.find("locale=") != std::string::npos;
     return w3gui::parse(text);
 }
 
@@ -359,8 +351,9 @@ bool nonAscii(const std::string& s) {
     return false;
 }
 
-// Runs one w3dconv.exe, copies its output to the window and to the step's log file. Returns its exit code (-1: cannot start).
-int runStep(const std::wstring& exe, const w3gui::Step& st, const std::wstring& outDir) {
+// Runs one converter step in this same executable (w3dconv or w3docc entry point), copies its output to the window and
+// to the step's log file. Returns its exit code (-1: cannot start).
+int runStep(const w3gui::Step& st, const std::wstring& outDir) {
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE rd = nullptr, wr = nullptr;
     if (!CreatePipe(&rd, &wr, &sa, 1 << 16)) return -1;
@@ -372,10 +365,13 @@ int runStep(const std::wstring& exe, const w3gui::Step& st, const std::wstring& 
     si.hStdOutput = si.hStdError = wr;
     si.hStdInput = nul;
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = widen(w3gui::commandLine(narrow(exe), st));
+    const bool occ = st.exe.find("w3docc") != std::string::npos;   // horizon / PVS steps use the w3docc entry point
+    std::string args = occ ? "--w3d-internal-occ" : "--w3d-internal-cli";
+    for (const auto& a : st.args) args += " " + w3gui::quoteArg(a);
+    std::wstring cmd = L"\"" + g_selfPath + L"\" " + widen(args);
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(0);
-    BOOL ok = CreateProcessW(nullptr, buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
+    BOOL ok = CreateProcessW(g_selfPath.c_str(), buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
                              g_exeDir.c_str(), &si, &pi);
     CloseHandle(wr);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
@@ -435,7 +431,6 @@ struct Job { w3gui::Settings s; };
 DWORD WINAPI worker(LPVOID p) {
     Job* job = (Job*)p;
     const w3gui::Settings& s = job->s;
-    std::wstring exe = g_exeDir + L"w3dconv.exe";
     std::wstring outDir = widen(s.out);
     SHCreateDirectoryExW(nullptr, outDir.c_str(), nullptr);
     std::vector<w3gui::Step> steps = w3gui::buildSteps(s);
@@ -448,13 +443,13 @@ DWORD WINAPI worker(LPVOID p) {
             addLine(L"Skipped: an earlier step failed.");
             continue;
         }
-        const std::wstring stepExe = steps[i].exe.empty() ? exe : g_exeDir + widen(steps[i].exe);
-        if (GetFileAttributesW(stepExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const bool occ = steps[i].exe.find("w3docc") != std::string::npos;
+        if (!occ && !steps[i].exe.empty() && steps[i].exe != "w3dconv.exe") {
             ++failed;
-            addLine(L"!!! " + widen(steps[i].exe) + L" is not next to w3dgui.exe.");
+            addLine(L"!!! Unknown converter step program: " + widen(steps[i].exe));
             continue;
         }
-        int rc = runStep(stepExe, steps[i], outDir);
+        int rc = runStep(steps[i], outDir);
         if (g_cancel) break;
         if (rc != 0) {
             ++failed;
@@ -481,32 +476,17 @@ DWORD WINAPI worker(LPVOID p) {
     return 0;
 }
 
-// "Everything" or "Selected parts": the choices of the other mode are greyed out. Creatures, players and ships are always
-// in "Everything"; interface, sound, armour and game objects can be left out of it.
-void applyMode() {
-    const bool all = checked(ID_MODE_ALL);
-    for (int id : {ID_PACKWORLD, ID_MAP, ID_RADIO_WORLD, ID_RADIO_REGION, ID_TX0, ID_TY0, ID_TX1, ID_TY1, ID_LAB_TILES, ID_DUNGEONS,
-                   ID_CREATURES, ID_PLAYERS, ID_TRANSPORTS})
-        EnableWindow(GetDlgItem(g_wnd, id), !all);
-    if (!all) {
-        const bool world = checked(ID_PACKWORLD), region = checked(ID_RADIO_REGION);
-        for (int id : {ID_MAP, ID_RADIO_WORLD, ID_RADIO_REGION}) EnableWindow(GetDlgItem(g_wnd, id), world);
-        for (int id : {ID_TX0, ID_TY0, ID_TX1, ID_TY1, ID_LAB_TILES}) EnableWindow(GetDlgItem(g_wnd, id), world && region);
-    }
-}
-
 void setRunning(bool running) {
-    for (int id : {ID_START, ID_DATA, ID_DATA_BROWSE, ID_OUT, ID_OUT_BROWSE, ID_MAP, ID_RADIO_WORLD, ID_RADIO_REGION, ID_TX0, ID_TY0, ID_TX1, ID_TY1,
-                   ID_LAB_TILES, ID_PACKWORLD, ID_CREATURES, ID_PLAYERS, ID_ITEMS, ID_TRANSPORTS, ID_GAMEOBJECTS, ID_DUNGEONS, ID_UI, ID_SOUND, ID_HLOD,
-                   ID_QUALITY, ID_EXTRA, ID_MODE_ALL, ID_MODE_SEL})
+    g_running = running;
+    for (int id : {ID_DATA, ID_DATA_BROWSE, ID_OUT, ID_OUT_BROWSE, ID_START, ID_LOCALE})
         EnableWindow(GetDlgItem(g_wnd, id), !running);
-    if (!running) applyMode();
     EnableWindow(GetDlgItem(g_wnd, ID_CANCEL), running);
-    HWND bar = GetDlgItem(g_wnd, ID_PROGRESS);
-    LONG_PTR st = GetWindowLongPtrW(bar, GWL_STYLE);
-    SetWindowLongPtrW(bar, GWL_STYLE, running ? (st | PBS_MARQUEE) : (st & ~(LONG_PTR)PBS_MARQUEE));
-    SendMessageW(bar, PBM_SETMARQUEE, running ? TRUE : FALSE, 30);
-    if (!running) SendMessageW(bar, PBM_SETPOS, 0, 0);
+    for (int id : {ID_DATA_BROWSE, ID_OUT_BROWSE, ID_START, ID_CANCEL, ID_OPEN, ID_LOCALE}) {
+        HWND b = GetDlgItem(g_wnd, id);
+        if (b) InvalidateRect(b, nullptr, FALSE);
+    }
+    RECT pr{kM, kProgressY, kM + kCardW, kProgressY + kProgressH};
+    InvalidateRect(g_wnd, &pr, FALSE);
 }
 
 std::wstring elapsed() {
@@ -521,7 +501,7 @@ std::wstring elapsed() {
 // The timer: the newest lines into the log box, the status line, the end of the run.
 void tick() {
     std::wstring text, status, stage;
-    bool linesDirty, statusDirty, finished;
+    bool linesDirty, finished;
     int failed;
     EnterCriticalSection(&g_cs);
     linesDirty = g_linesDirty;
@@ -529,7 +509,6 @@ void tick() {
         for (const std::wstring& l : g_lines) { text += l; text += L"\r\n"; }
         g_linesDirty = false;
     }
-    statusDirty = g_statusDirty;
     g_statusDirty = false;
     status = g_status;
     stage = g_stage;
@@ -546,24 +525,27 @@ void tick() {
         SendMessageW(h, WM_SETREDRAW, TRUE, 0);
         InvalidateRect(h, nullptr, TRUE);
     }
-    if (g_thread) {
-        (void)statusDirty;
+    if (g_running) {
         setText(ID_STATUS, status + L"   (" + elapsed() + L")");
         setText(ID_STAGE, stage.empty() ? L"" : L"Now: " + stage);
     }
     if (finished) {
         if (g_thread) { WaitForSingleObject(g_thread, 5000); CloseHandle(g_thread); g_thread = nullptr; }
-        setRunning(false);
         const std::wstring out = getText(ID_OUT), took = elapsed();
         g_startTick = 0;
         if (failed < 0) {
+            g_outcome = 3;
+            setRunning(false);
             setText(ID_STATUS, L"Cancelled after " + took + L".");
             addLine(L"Cancelled.");
         } else if (failed == 0) {
+            g_outcome = 1;
+            setRunning(false);
             setText(ID_STATUS, L"Done in " + took + L". Copy the contents of the output folder to sdmc:/3ds/w3dproto/");
             addLine(L"All done in " + took + L". Copy the contents of " + out + L" to sdmc:/3ds/w3dproto/ on the SD card.");
-            SendDlgItemMessageW(g_wnd, ID_PROGRESS, PBM_SETPOS, 100, 0);
         } else {
+            g_outcome = 2;
+            setRunning(false);
             setText(ID_STATUS, L"Finished with errors after " + took + L": see the log (log_*.txt in the output folder).");
             addLine(L"Steps with errors: " + std::to_wstring(failed) + L". The logs are in " + out);
         }
@@ -574,11 +556,9 @@ void tick() {
 }
 
 void startRun() {
-    w3gui::Settings s = readUi();
+    w3gui::Settings s = buildSettings();
     std::string bad = w3gui::validate(s);
     if (bad.empty() && !dirExists(widen(s.data))) bad = "Data folder not found: " + s.data;
-    if (bad.empty() && GetFileAttributesW((g_exeDir + L"w3dconv.exe").c_str()) == INVALID_FILE_ATTRIBUTES)
-        bad = "w3dconv.exe is not next to w3dgui.exe.";
     if (!bad.empty()) {
         MessageBoxW(g_wnd, widen(bad).c_str(), L"WoW 3DS Converter", MB_ICONWARNING);
         return;
@@ -591,9 +571,9 @@ void startRun() {
     g_finished = false;
     LeaveCriticalSection(&g_cs);
     if (nonAscii(s.data) || nonAscii(s.out))
-        addLine(L"Warning: the paths contain non-Latin letters, w3dconv.exe may fail to open them. Prefer paths like C:\\wow\\Data and C:\\w3dproto.");
-    if (s.everything) addLine(L"Everything: every map, dungeon and raid. This takes hours and several GB of disk space.");
-    else if (s.world && s.packWorld) addLine(L"Whole map: this takes a long time. A pack over 4 GB cannot be written (FAT32 and format limit).");
+        addLine(L"Warning: the paths contain non-Latin letters, the converter may fail to open them. Prefer paths like C:\\wow\\Data and C:\\w3dproto.");
+    addLine(L"Everything: every map, dungeon and raid, plus interface, sound, models, creatures, players, ships and game objects.");
+    g_outcome = 0;
     g_cancel = 0;
     g_startTick = GetTickCount64();
     setRunning(true);
@@ -618,128 +598,314 @@ HWND mk(const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int 
     SendMessageW(c, WM_SETFONT, (WPARAM)(f ? f : g_font), TRUE);
     return c;
 }
-HWND group(const wchar_t* title, int x, int y, int w, int h) { return mk(L"BUTTON", title, BS_GROUPBOX, x, y, w, h, 0, 0, g_bold); }
-HWND check(const wchar_t* t, int x, int y, int w, int id) { return mk(L"BUTTON", t, BS_AUTOCHECKBOX | WS_TABSTOP, x, y, w, 20, id); }
-HWND label(const wchar_t* t, int x, int y, int w, int id = 0, DWORD style = 0) { return mk(L"STATIC", t, style, x, y, w, 18, id); }
-
-constexpr int kW = 660;   // client width
-constexpr int kM = 14;    // margin
-constexpr int kIn = 26;   // inside a group
+HWND label(const wchar_t* t, int x, int y, int w, int h, int id, HFONT f = nullptr, DWORD style = 0) {
+    return mk(L"STATIC", t, style, x, y, w, h, id, 0, f);
+}
 
 void createControls() {
-    const DWORD edit = WS_TABSTOP | ES_AUTOHSCROLL | WS_BORDER;
-    const int gw = kW - 2 * kM;
-    int y = 10;
+    const DWORD editStyle = WS_TABSTOP | ES_AUTOHSCROLL;
+    const DWORD btnStyle = BS_OWNERDRAW | WS_TABSTOP;
+    const int x = kM + 20, w = kCardW - 40;   // inside a card
+    const int editW = w - 112, browseX = x + editW + 12;
     // ---- folders
-    group(L"Folders", kM, y, gw, 118);
-    label(L"WoW 1.12 Data folder (the one with the .MPQ files)", kM + 12, y + 22, 400);
-    mk(L"EDIT", L"", edit, kM + 12, y + 40, gw - 130, 24, ID_DATA, WS_EX_CLIENTEDGE);
-    mk(L"BUTTON", L"Browse...", WS_TABSTOP, kM + gw - 108, y + 40, 96, 24, ID_DATA_BROWSE);
-    label(L"Output folder (copy its contents to sdmc:/3ds/w3dproto/ on the SD card)", kM + 12, y + 70, 500);
-    mk(L"EDIT", L"", edit, kM + 12, y + 88, gw - 130, 24, ID_OUT, WS_EX_CLIENTEDGE);
-    mk(L"BUTTON", L"Browse...", WS_TABSTOP, kM + gw - 108, y + 88, 96, 24, ID_OUT_BROWSE);
-    y += 128;
-    // ---- what
-    group(L"What to convert", kM, y, gw, 176);
-    mk(L"BUTTON", L"Everything (recommended): every map, dungeon and raid with one shared asset pool",
-       BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, kM + 12, y + 22, gw - 24, 20, ID_MODE_ALL);
-    label(L"map<ID>.w3dp for each map + common*.w3dp. Takes hours and several GB.", kM + 32, y + 42, gw - 50);
-    mk(L"BUTTON", L"Selected parts only", BS_AUTORADIOBUTTON | WS_TABSTOP, kM + 12, y + 66, 200, 20, ID_MODE_SEL);
-    const int sx = kM + 32;
-    check(L"World map:", sx, y + 92, 96, ID_PACKWORLD);
-    HWND map = mk(L"COMBOBOX", L"", CBS_DROPDOWN | WS_TABSTOP | WS_VSCROLL, sx + 100, y + 90, 130, 120, ID_MAP);
-    for (const wchar_t* m : {L"Azeroth", L"Kalimdor"}) SendMessageW(map, CB_ADDSTRING, 0, (LPARAM)m);
-    mk(L"BUTTON", L"whole map", BS_AUTORADIOBUTTON | WS_GROUP | WS_TABSTOP, sx + 246, y + 92, 96, 20, ID_RADIO_WORLD);
-    mk(L"BUTTON", L"tiles:", BS_AUTORADIOBUTTON | WS_TABSTOP, sx + 346, y + 92, 56, 20, ID_RADIO_REGION);
-    const int ids[] = {ID_TX0, ID_TY0, ID_TX1, ID_TY1};
-    const int tx[] = {sx + 404, sx + 446, sx + 502, sx + 544};
-    for (int i = 0; i < 4; ++i) mk(L"EDIT", L"", WS_TABSTOP | ES_NUMBER | WS_BORDER, tx[i], y + 90, 36, 22, ids[i], WS_EX_CLIENTEDGE);
-    label(L"to", sx + 485, y + 93, 16, ID_LAB_TILES);
-    label(L"Azeroth = Eastern Kingdoms (test.w3dp), Kalimdor = map1.w3dp. Tiles: x y from - x y to, 0..63.", sx + 18, y + 116, gw - 60);
-    check(L"Dungeons and raids (one map<ID>.w3dp each)", sx, y + 142, 320, ID_DUNGEONS);
-    y += 186;
-    // ---- content
-    group(L"Content", kM, y, gw, 124);
-    const int c1 = kM + 12, c2 = kM + 12 + gw / 3, c3 = kM + 12 + 2 * gw / 3;
-    check(L"Interface and texts", c1, y + 22, 190, ID_UI);
-    check(L"Sound and music", c2, y + 22, 190, ID_SOUND);
-    check(L"Armor and weapons", c3, y + 22, 190, ID_ITEMS);
-    check(L"Creatures", c1, y + 46, 190, ID_CREATURES);
-    check(L"Players", c2, y + 46, 190, ID_PLAYERS);
-    check(L"Ships and zeppelins", c3, y + 46, 190, ID_TRANSPORTS);
-    check(L"All game objects (chests, lamps, decorations; large)", c1, y + 70, 360, ID_GAMEOBJECTS);
-    check(L"Horizon meshes (far buildings; minutes)", c1 + gw / 2 - 10, y + 94, gw / 2 - 10, ID_HLOD);
-    y += 134;
-    // ---- options
-    group(L"Options", kM, y, gw, 94);
-    label(L"Texture quality:", kM + 12, y + 26, 100);
-    HWND q = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, kM + 112, y + 22, 100, 100, ID_QUALITY);
-    for (const wchar_t* m : {L"fast", L"better", L"best"}) SendMessageW(q, CB_ADDSTRING, 0, (LPARAM)m);
-    label(L"Game language:", kM + 224, y + 26, 76);
-    g_localeItems.assign(kLocaleCodes, kLocaleCodes + kLocaleCount);
-    HWND lc = mk(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP | WS_VSCROLL, kM + 304, y + 22, 160, 180, ID_LOCALE);
-    for (const wchar_t* l : kLocaleLabels) SendMessageW(lc, CB_ADDSTRING, 0, (LPARAM)l);
-    mk(L"BUTTON", L"Check available languages", WS_TABSTOP, kM + 468, y + 22, 164, 24, ID_LOCALE_CLIENT);
-    mk(L"STATIC", L"Available languages: -", SS_ENDELLIPSIS, kM + 304, y + 46, 328, 14, ID_LOCALE_INFO);
-    label(L"Extra options:", kM + 12, y + 64, 100);
-    mk(L"EDIT", L"", edit, kM + 112, y + 60, gw - 124, 24, ID_EXTRA, WS_EX_CLIENTEDGE);
-    y += 104;
-    // ---- run
-    mk(L"BUTTON", L"Start", BS_DEFPUSHBUTTON | WS_TABSTOP, kM, y, 130, 32, ID_START, 0, g_bold);
-    mk(L"BUTTON", L"Cancel", WS_TABSTOP | WS_DISABLED, kM + 138, y, 100, 32, ID_CANCEL);
-    mk(L"BUTTON", L"Open the output folder", WS_TABSTOP, kM + gw - 190, y, 190, 32, ID_OPEN);
-    y += 40;
-    mk(L"msctls_progress32", L"", PBS_SMOOTH, kM, y, gw, 12, ID_PROGRESS);
-    y += 18;
-    mk(L"STATIC", L"Ready.", SS_ENDELLIPSIS, kM, y, gw, 18, ID_STATUS, 0, g_bold);
-    y += 20;
-    mk(L"STATIC", L"", SS_ENDELLIPSIS, kM, y, gw, 18, ID_STAGE);
-    y += 22;
-    HWND logBox = mk(L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_BORDER, kM, y, gw, 126, ID_LOG,
-                     WS_EX_CLIENTEDGE, g_mono);
+    label(L"WoW 1.12 Data folder", x, 112, 220, 19, ID_LAB_DATA_TITLE, g_bold);
+    label(L"The folder that contains the .MPQ files", 270, 113, 406, 17, ID_LAB_DATA_HINT, g_small, SS_RIGHT);
+    HWND e1 = mk(L"EDIT", L"", editStyle, x, kEditY1, editW, kEditH, ID_DATA);
+    SendMessageW(e1, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+    mk(L"BUTTON", L"Browse...", btnStyle, browseX, kEditY1, 100, kEditH, ID_DATA_BROWSE);
+
+    label(L"Output folder", x, 208, 220, 19, ID_LAB_OUT_TITLE, g_bold);
+    label(L"Copy its contents to sdmc:/3ds/w3dproto/ on the SD card", 270, 209, 406, 17, ID_LAB_OUT_HINT, g_small, SS_RIGHT);
+    HWND e2 = mk(L"EDIT", L"", editStyle, x, kEditY2, editW, kEditH, ID_OUT);
+    SendMessageW(e2, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
+    mk(L"BUTTON", L"Browse...", btnStyle, browseX, kEditY2, 100, kEditH, ID_OUT_BROWSE);
+
+    // ---- preset information
+    label(L"Convert everything", x, 300, 300, 22, ID_LAB_PRESET_TITLE, g_bold);
+    mk(L"BUTTON", L"", btnStyle, x + w - 260, 298, 260, 26, ID_LOCALE, 0, g_small);
+    label(L"\u2022  Every map, dungeon and raid in one shared asset pool", x, 328, w, 17, ID_BULLET1, g_small);
+    label(L"\u2022  Interface, texts, sounds and music, models, creatures, players, ships and game objects", x, 346, w, 17, ID_BULLET2, g_small);
+    label(L"\u2022  Horizon meshes for distant buildings generated automatically", x, 364, w, 17, ID_BULLET3, g_small);
+
+    // ---- actions
+    mk(L"BUTTON", L"Start conversion", btnStyle, kM, 404, 170, 40, ID_START, 0, g_bold);
+    mk(L"BUTTON", L"Cancel", btnStyle | WS_DISABLED, 206, 404, 110, 40, ID_CANCEL);
+    mk(L"BUTTON", L"Open output folder", btnStyle, kW - kM - 190, 404, 190, 40, ID_OPEN);
+
+    // ---- status and log
+    label(L"Ready.", kM, 472, kCardW, 21, ID_STATUS, g_bold, SS_ENDELLIPSIS);
+    label(L"", kM, 494, kCardW, 18, ID_STAGE, g_small, SS_ENDELLIPSIS);
+    HWND logBox = mk(L"EDIT", L"", WS_TABSTOP | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+                     kM, 518, kCardW, 122, ID_LOG, 0, g_mono);
+    SendMessageW(logBox, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(8, 8));
     SendMessageW(logBox, EM_SETLIMITTEXT, 0x7FFFFFFE, 0);
 }
-constexpr int kH = 10 + 128 + 186 + 134 + 104 + 40 + 18 + 20 + 22 + 126 + 14;   // client height
+
+// ---- painting
+void fillSolid(HDC dc, const RECT& r, COLORREF c) {
+    HBRUSH b = CreateSolidBrush(c);
+    FillRect(dc, &r, b);
+    DeleteObject(b);
+}
+void fillRound(HDC dc, const RECT& r, int radius, COLORREF fill, COLORREF border) {
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN p = CreatePen(PS_SOLID, 1, border);
+    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, radius * 2, radius * 2);
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+}
+void drawCard(HDC dc, int x, int y, int w, int h) {
+    RECT sh{x, y + 2, x + w, y + h + 2};
+    fillRound(dc, sh, 12, RGB(232, 237, 246), RGB(232, 237, 246));
+    RECT r{x, y, x + w, y + h};
+    fillRound(dc, r, 12, RGB(255, 255, 255), kCardBorder);
+}
+RECT ctrlRect(int id) {
+    RECT r{};
+    HWND c = GetDlgItem(g_wnd, id);
+    if (c) {
+        GetWindowRect(c, &r);
+        MapWindowPoints(nullptr, g_wnd, (LPPOINT)&r, 2);
+    }
+    return r;
+}
+void drawEditBorder(HDC dc, int id) {
+    RECT r = ctrlRect(id);
+    if (!r.right) return;
+    InflateRect(&r, 1, 1);
+    const bool focus = GetFocus() == GetDlgItem(g_wnd, id);
+    fillSolid(dc, r, focus ? kAccent : kEditBorder);
+}
+void drawHeader(HDC dc) {
+    const int topR = 19, topG = 43, topB = 76;
+    const int botR = 27, botG = 71, botB = 125;
+    for (int y = 0; y <= 80; ++y) {
+        const int r = topR + (botR - topR) * y / 80;
+        const int g = topG + (botG - topG) * y / 80;
+        const int b = topB + (botB - topB) * y / 80;
+        RECT row{0, y, kW, y + 1};
+        fillSolid(dc, row, RGB(r, g, b));
+    }
+    RECT strip{0, 81, kW, 84};
+    fillSolid(dc, strip, RGB(59, 130, 246));
+
+    const int oldBk = SetBkMode(dc, TRANSPARENT);
+    HGDIOBJ oldFont = SelectObject(dc, g_title);
+    SetTextColor(dc, RGB(255, 255, 255));
+    RECT tr{26, 14, kW - 124, 48};
+    DrawTextW(dc, L"WoW 3DS Converter", -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, g_sub);
+    SetTextColor(dc, RGB(190, 214, 246));
+    RECT sr{27, 49, kW - 130, 71};
+    DrawTextW(dc, L"Turn a World of Warcraft 1.12 client into a ready-to-play pack for Nintendo 3DS", -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    RECT br{kW - 24 - 74, 22, kW - 24, 62};
+    fillRound(dc, br, 10, RGB(59, 130, 246), RGB(125, 170, 250));
+    SelectObject(dc, g_bold);
+    SetTextColor(dc, RGB(255, 255, 255));
+    DrawTextW(dc, L"3DS", -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, oldFont);
+    SetBkMode(dc, oldBk);
+}
+void drawProgress(HDC dc) {
+    RECT tr{kM, kProgressY, kM + kCardW, kProgressY + kProgressH};
+    HRGN clip = CreateRoundRectRgn(tr.left, tr.top, tr.right + 1, tr.bottom + 1, 10, 10);
+    const int saved = SaveDC(dc);
+    SelectClipRgn(dc, clip);
+    fillSolid(dc, tr, kTrack);
+    if (g_running) {
+        const int total = tr.right - tr.left, seg = 210;
+        const int pos = (int)((GetTickCount64() / 6) % (ULONGLONG)(total + seg)) - seg;
+        RECT fr{std::max<LONG>(tr.left, tr.left + pos), tr.top, std::min<LONG>(tr.right, tr.left + pos + seg), tr.bottom};
+        if (fr.right > fr.left) fillSolid(dc, fr, kAccent);
+    } else if (g_outcome == 1) {
+        fillSolid(dc, tr, RGB(22, 163, 74));
+    } else if (g_outcome == 2) {
+        fillSolid(dc, tr, RGB(220, 38, 38));
+    } else if (g_outcome == 3) {
+        fillSolid(dc, tr, RGB(148, 163, 184));
+    }
+    RestoreDC(dc, saved);
+    DeleteObject(clip);
+}
+void drawAll(HDC dc, const RECT& client) {
+    FillRect(dc, &client, g_bgBrush);
+    drawHeader(dc);
+    drawCard(dc, kM, 100, kCardW, 88);
+    drawCard(dc, kM, 196, kCardW, 88);
+    drawCard(dc, kM, 292, kCardW, 98);
+    drawEditBorder(dc, ID_DATA);
+    drawEditBorder(dc, ID_OUT);
+    drawEditBorder(dc, ID_LOG);
+    drawProgress(dc);
+}
+
+bool drawButton(const DRAWITEMSTRUCT* ds) {
+    if (!ds || ds->CtlType != ODT_BUTTON) return false;
+    const int id = (int)ds->CtlID;
+    const bool primary = id == ID_START;
+    const bool pressed = (ds->itemState & ODS_SELECTED) != 0;
+    const bool disabled = (ds->itemState & ODS_DISABLED) != 0;
+    const bool focus = (ds->itemState & ODS_FOCUS) != 0;
+    COLORREF fill, border, text;
+    if (primary) {
+        fill = disabled ? kAccentDisabled : pressed ? kAccentPressed : kAccent;
+        border = focus && !disabled ? RGB(147, 197, 253) : fill;
+        text = disabled ? RGB(240, 244, 252) : RGB(255, 255, 255);
+    } else {
+        fill = disabled ? RGB(243, 245, 249) : pressed ? RGB(226, 235, 250) : RGB(255, 255, 255);
+        border = focus && !disabled ? kAccent : disabled ? RGB(226, 232, 240) : kEditBorder;
+        text = disabled ? RGB(156, 163, 175) : RGB(30, 41, 59);
+    }
+    HDC dc = ds->hDC;
+    FillRect(dc, &ds->rcItem, g_bgBrush);
+    RECT r = ds->rcItem;
+    InflateRect(&r, -1, -1);
+    fillRound(dc, r, 8, fill, border);
+    wchar_t txt[64] = {};
+    GetWindowTextW(ds->hwndItem, txt, 64);
+    HFONT f = (HFONT)SendMessageW(ds->hwndItem, WM_GETFONT, 0, 0);
+    if (!f) f = g_font;
+    HGDIOBJ of = SelectObject(dc, f);
+    const int ob = SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, text);
+    RECT tr = ds->rcItem;
+    DrawTextW(dc, txt, -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SetBkMode(dc, ob);
+    SelectObject(dc, of);
+    return true;
+}
 
 LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
         case WM_CREATE: {
             g_wnd = h;
             createControls();
-            bool found = false, localeSaved = true;
-            writeUi(loadSettings(&found, &localeSaved));
-            applyMode();
-            g_scanSelectClient = !found || !localeSaved;
+            bool found = false;
+            writeUi(loadSettings(&found));
+            g_scanSelectClient = !found;   // first start / new settings: take the client's own language
             SetTimer(h, kTimer, 250, nullptr);
-            SetTimer(h, kLangTimer, 200, nullptr);   // 7.16: filter the language list after the window is up
+            SetTimer(h, kLangTimer, 200, nullptr);   // detect the client's language after the window is up
+            SetTimer(h, kAnimTimer, 33, nullptr);
             return 0;
+        }
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps{};
+            HDC dc = BeginPaint(h, &ps);
+            RECT ur{};
+            GetUpdateRect(h, &ur, FALSE);
+            const RECT pr{kM, kProgressY, kM + kCardW, kProgressY + kProgressH};
+            if (ur.left >= pr.left && ur.top >= pr.top && ur.right <= pr.right && ur.bottom <= pr.bottom) {
+                fillSolid(dc, ps.rcPaint, kBg);
+                drawProgress(dc);
+            } else {
+                RECT cr{};
+                GetClientRect(h, &cr);
+                HDC mem = CreateCompatibleDC(dc);
+                HBITMAP bmp = CreateCompatibleBitmap(dc, cr.right, cr.bottom);
+                HGDIOBJ old = SelectObject(mem, bmp);
+                drawAll(mem, cr);
+                BitBlt(dc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+            }
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM:
+            return drawButton((const DRAWITEMSTRUCT*)l) ? TRUE : FALSE;
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = (HDC)w;
+            HWND c = (HWND)l;
+            const int id = GetDlgCtrlID(c);
+            if (id == ID_STATUS || id == ID_STAGE) {
+                SetTextColor(dc, id == ID_STATUS ? kText : kMuted);
+                SetBkColor(dc, kBg);
+                return (LRESULT)g_bgBrush;
+            }
+            if (id == ID_DATA || id == ID_OUT) {   // a disabled edit control asks for a static colour
+                SetTextColor(dc, kMuted);
+                SetBkColor(dc, RGB(255, 255, 255));
+                return (LRESULT)g_whiteBrush;
+            }
+            if (id == ID_LAB_DATA_HINT || id == ID_LAB_OUT_HINT) SetTextColor(dc, kMuted);
+            else if (id == ID_BULLET1 || id == ID_BULLET2 || id == ID_BULLET3) SetTextColor(dc, kSecondaryText);
+            else SetTextColor(dc, kText);
+            SetBkColor(dc, RGB(255, 255, 255));
+            return (LRESULT)g_whiteBrush;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = (HDC)w;
+            SetTextColor(dc, kText);
+            SetBkColor(dc, RGB(255, 255, 255));
+            return (LRESULT)g_whiteBrush;
         }
         case WM_TIMER:
             if (w == kLangTimer) {
                 KillTimer(h, kLangTimer);
                 scanAvailableLanguages(g_scanSelectClient, true);
                 g_scanSelectClient = false;
+            } else if (w == kAnimTimer) {
+                if (g_running) {
+                    RECT pr{kM, kProgressY, kM + kCardW, kProgressY + kProgressH};
+                    InvalidateRect(h, &pr, FALSE);
+                }
             } else if (w == kTimer) {
                 tick();
             }
             return 0;
-        case WM_COMMAND:
-            switch (LOWORD(w)) {
+        case WM_COMMAND: {
+            const int id = LOWORD(w), ev = HIWORD(w);
+            if ((id == ID_DATA || id == ID_OUT || id == ID_LOG) && (ev == EN_SETFOCUS || ev == EN_KILLFOCUS)) {
+                RECT r = ctrlRect(id);
+                InflateRect(&r, 3, 3);
+                InvalidateRect(h, &r, FALSE);
+                if (id == ID_DATA && ev == EN_KILLFOCUS) scanAvailableLanguages(true);
+                return 0;
+            }
+            switch (id) {
                 case ID_DATA_BROWSE: {
                     std::wstring p = browse(h, L"Data folder of the WoW 1.12 client");
                     if (!p.empty()) { setText(ID_DATA, p); scanAvailableLanguages(true, true); }
                     return 0;
                 }
-                case ID_LOCALE_CLIENT: scanAvailableLanguages(false, true); return 0;
+                case ID_LOCALE: {
+                    if (g_running) return 0;
+                    std::vector<std::string> items = g_localeItems.empty()
+                                                         ? std::vector<std::string>(kLocaleCodes, kLocaleCodes + kLocaleCount)
+                                                         : g_localeItems;
+                    HMENU menu = CreatePopupMenu();
+                    if (!menu) return 0;
+                    for (size_t i = 0; i < items.size(); ++i) {
+                        const UINT flags = MF_STRING | (items[i] == g_locale ? MF_CHECKED : 0);
+                        AppendMenuW(menu, flags, (UINT_PTR)(i + 1), kLocaleLabels[localeIndex(items[i])]);
+                    }
+                    RECT br = ctrlRect(ID_LOCALE);
+                    POINT pt{br.right, br.bottom + 2};
+                    ClientToScreen(h, &pt);
+                    SetForegroundWindow(h);
+                    const int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTALIGN | TPM_TOPALIGN, pt.x, pt.y, 0, h, nullptr);
+                    DestroyMenu(menu);
+                    if (cmd >= 1 && (size_t)cmd <= items.size()) {
+                        g_locale = items[(size_t)cmd - 1];
+                        updateLangLabel();
+                        InvalidateRect(GetDlgItem(h, ID_LOCALE), nullptr, FALSE);
+                        saveSettings();
+                    }
+                    return 0;
+                }
                 case ID_OUT_BROWSE: {
                     std::wstring p = browse(h, L"Output folder");
                     if (!p.empty()) setText(ID_OUT, p);
                     return 0;
                 }
                 case ID_START: startRun(); return 0;
-                case ID_MODE_ALL: case ID_MODE_SEL: case ID_PACKWORLD: case ID_RADIO_WORLD: case ID_RADIO_REGION:
-                    if (!g_thread) applyMode();
-                    return 0;
                 case ID_CANCEL:
                     InterlockedExchange(&g_cancel, 1);
                     EnterCriticalSection(&g_cs);
@@ -752,11 +918,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     return 0;
                 }
             }
-            if (LOWORD(w) == ID_DATA && HIWORD(w) == EN_KILLFOCUS) {   // typed path: check its languages too
-                scanAvailableLanguages(true);
-                return 0;
-            }
             break;
+        }
         case WM_CLOSE:
             if (g_thread) {
                 if (MessageBoxW(h, L"A conversion is running. Cancel it and exit?", L"WoW 3DS Converter", MB_YESNO | MB_ICONQUESTION) != IDYES) return 0;
@@ -768,6 +931,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             saveSettings();
             KillTimer(h, kTimer);
+            KillTimer(h, kLangTimer);
+            KillTimer(h, kAnimTimer);
             DestroyWindow(h);
             return 0;
         case WM_DESTROY:
@@ -779,38 +944,43 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+int runConverterGui(HINSTANCE inst, int show) {
     InitializeCriticalSection(&g_cs);
     wchar_t path[MAX_PATH];
     GetModuleFileNameW(nullptr, path, MAX_PATH);
+    g_selfPath = path;
     g_exeDir = path;
     g_exeDir.resize(g_exeDir.find_last_of(L'\\') + 1);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX icc{sizeof icc, ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
-    NONCLIENTMETRICSW ncm{};
-    ncm.cbSize = sizeof ncm;
-    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0);
-    g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-    LOGFONTW bold = ncm.lfMessageFont;
-    bold.lfWeight = FW_SEMIBOLD;
-    g_bold = CreateFontIndirectW(&bold);
-    LOGFONTW mono = ncm.lfMessageFont;
-    mono.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
-    wcscpy(mono.lfFaceName, L"Consolas");
-    g_mono = CreateFontIndirectW(&mono);
+    g_bgBrush = CreateSolidBrush(kBg);
+    g_whiteBrush = CreateSolidBrush(RGB(255, 255, 255));
+    g_font = CreateFontW(-15, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_bold = CreateFontW(-15, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_small = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_title = CreateFontW(-26, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_sub = CreateFontW(-14, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                        CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    g_mono = CreateFontW(-13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                         CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
     WNDCLASSW wc{};
     wc.lpfnWndProc = proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = g_bgBrush;
     wc.lpszClassName = L"w3dgui";
     wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     RegisterClassW(&wc);
     RECT r{0, 0, kW, kH};
-    AdjustWindowRect(&r, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE);
-    HWND w = CreateWindowW(L"w3dgui", L"WoW 3DS Converter", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-                           CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
+    const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+    AdjustWindowRect(&r, style, FALSE);
+    HWND w = CreateWindowW(L"w3dgui", L"WoW 3DS Converter", style | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
+                           r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
     ShowWindow(w, show);
     UpdateWindow(w);
     MSG msg;
@@ -820,5 +990,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             DispatchMessageW(&msg);
         }
     }
+    DeleteObject(g_bgBrush);
+    DeleteObject(g_whiteBrush);
+    DeleteObject(g_font);
+    DeleteObject(g_bold);
+    DeleteObject(g_small);
+    DeleteObject(g_title);
+    DeleteObject(g_sub);
+    DeleteObject(g_mono);
     return (int)msg.wParam;
 }

@@ -135,11 +135,16 @@ if(MINGW)
   target_link_options(w3docc PRIVATE -static)
 endif()
 
-# The converter window (stage 5.22): Windows only; it starts w3dconv.exe (next to it) step by step.
+# The standalone converter window (stage 5.22): ONE executable with the window and all conversion logic linked in
+# (w3dcore + the w3dconv entry point of src/main.cpp + the w3docc horizon/visibility entry point of src/occ.cpp).
+# Steps are run by starting this same .exe again with internal arguments; no w3dconv.exe / w3docc.exe is needed next to it.
 if(WIN32 OR MINGW)
-  add_executable(w3dgui WIN32 gui/w3dgui.cpp)
+  add_executable(w3dgui WIN32 gui/w3dgui.cpp gui/standalone_main.cpp src/main.cpp src/occ.cpp
+                 ${CMAKE_CURRENT_SOURCE_DIR}/../proto3ds/source/wmo_portals.cpp)
+  target_compile_definitions(w3dgui PRIVATE W3D_CONV_NO_MAIN=1 W3D_OCC_NO_MAIN=1)
+  target_include_directories(w3dgui PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../proto3ds/source ${wowee_SOURCE_DIR}/extern)
   if(MINGW)
     target_link_options(w3dgui PRIVATE -static -municode)   # the release .exe: no DLLs, wWinMain
   endif()
-  target_link_libraries(w3dgui PRIVATE comctl32 shell32 ole32 user32 gdi32)
+  target_link_libraries(w3dgui PRIVATE w3dcore comctl32 shell32 ole32 user32 gdi32)
 endif()

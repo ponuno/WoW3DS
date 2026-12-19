@@ -19,7 +19,7 @@ enum class GlueScreen : uint8_t { Login, RealmList, CharSelect, CharCreate };
 
 enum class GlueAction : uint8_t {
     None,
-    EditServer, EditAccount, EditPassword, Login, Offline, Quit, ToggleProtocol, ToggleLog,   // login
+    EditServer, EditAccount, EditPassword, Login, Offline, Quit, ToggleProtocol, ToggleLog, ToggleOfflineProfile,   // login
     CancelWait, DismissMessage,                                                             // dialogs
     RealmAccept, RealmCancel,                                                               // realm list
     EnterWorld, CreateNew, DeleteCharacter, ChangeRealm, Back, Explore,                    // character list
@@ -33,6 +33,7 @@ struct GlueModel {
     bool havePassword = false;
     int protocol = 3;
     bool turtle = false;   // 6.58
+    bool forever = false;  // WoW: Forever 1.60.1
     bool packetLog = false;
     std::string wait;              // non-empty: a "Connecting..." dialog over the screen (Cancel unless waitFixed)
     bool waitFixed = false;        // cannot be cancelled (entering the world, creating a character)
@@ -45,6 +46,7 @@ struct GlueModel {
     bool appearanceKnown = false;  // false while its CHRS entry loads (or the pack has none)
     bool sceneDrawn = false;       // a 3D scene is behind the top screen (else a backdrop is painted)
     bool offline = false;          // the local offline profile: "Explore" instead of "Change Realm"
+    std::string offlineProfileName; // "World: Vanilla" / "World: Turtle" on the bottom-left button
 };
 
 struct GlueInput {

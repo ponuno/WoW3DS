@@ -21,12 +21,13 @@
 namespace w3n {
 namespace offline {
 
-constexpr uint16_t kSaveVersion = 1;
+constexpr uint16_t kSaveVersion = 4;
 
 struct OfflineSaveData {
     uint32_t version = kSaveVersion;
     uint32_t seed = 0x57334F46u;      // world seed: the same save replays the same spawn rolls
     uint32_t playTimeSec = 0;
+    std::string profileId;            // v3: "vanilla" or "turtle" (empty in v1/v2)
     // Up to four local characters (the glue character screen lists them). 'player' is a working copy
     // of roster[active] for the world; it is written back before saving.
     std::array<CharacterProfile, 4> roster{};
@@ -34,8 +35,15 @@ struct OfflineSaveData {
     uint8_t active = 0;
     CharacterProfile player;
     std::array<CharacterProfile, kMaxParty> bots{};
+    std::vector<ItemInstance> items;
+    uint64_t nextItemId = 1;
+    LootSettings loot{};
     PartyCommandState commands{};
+    // v4: which of the four companions are currently in the group (bit i = companion i).
+    // Older saves had all four in the party, which is also the default.
+    uint8_t companionMask = 0x0F;
     std::vector<QuestLogEntry> quests;
+    std::vector<uint32_t> completedQuests;   // v3 trailing block: quests already turned in
 };
 
 bool saveOffline(const char* path, const OfflineSaveData& data, std::string& err);

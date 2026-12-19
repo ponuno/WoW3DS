@@ -272,15 +272,24 @@ void TcpSocket::close() {
     connected_ = false;
 }
 
+int TcpSocket::sendSome(const void* data, size_t len) {
+    if (fd_ < 0) return -1;
+    const int n = (int)::send((sock_t)fd_, (const char*)data, (int)len, 0);
+    if (n > 0) return n;
+    const int e = n < 0 ? lastErr() : 0;
+    if (n < 0 && (W3N_WOULDBLOCK(e) || W3N_TRANSIENT(e))) { if (!W3N_WOULDBLOCK(e)) ++transient_; return 0; }
+    reason_ = n < 0 ? "send error " + std::to_string(e) : "send returned 0";
+    return -1;
+}
+
 bool TcpSocket::sendAll(const void* data, size_t len) {
     const char* p = (const char*)data;
     uint64_t start = nowMs();
     while (len > 0 && fd_ >= 0) {
-        int n = (int)::send((sock_t)fd_, p, (int)len, 0);
+        const int n = sendSome(p, len);
         if (n > 0) { p += n; len -= (size_t)n; continue; }
-        const int e = lastErr();
-        if (n < 0 && (W3N_WOULDBLOCK(e) || W3N_TRANSIENT(e)) && nowMs() - start < 5000) { if (!W3N_WOULDBLOCK(e)) ++transient_; sleepMs(1); continue; }
-        reason_ = n < 0 ? "send error " + std::to_string(e) + (nowMs() - start >= 5000 ? " (blocked 5 s)" : "") : "send returned 0";
+        if (n == 0 && nowMs() - start < 5000) { sleepMs(1); continue; }
+        if (n == 0) reason_ = "send blocked 5 s";
         close();
         return false;
     }

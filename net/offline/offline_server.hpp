@@ -19,8 +19,11 @@
 #include <vector>
 
 #include "../client.hpp"
+#include "companion_ai.hpp"
 #include "offline_core.hpp"
 #include "offline_save.hpp"
+#include "slm/brandon_slm.hpp"
+#include "tactical_gru.hpp"
 
 namespace w3n {
 namespace offline {
@@ -29,7 +32,12 @@ class OfflineSession {
 public:
     using PacketSink = std::function<void(uint16_t opcode, const Bytes& data)>;
 
-    void setup(const WorldData* data, const char* savePath);
+    OfflineSession() = default;
+    ~OfflineSession();
+    OfflineSession(const OfflineSession&) = delete;
+    OfflineSession& operator=(const OfflineSession&) = delete;
+
+    void setup(const WorldData* data, const char* savePath, const char* profileKey = "vanilla");
     // Load the profile, or create a fresh one. The four companions come from the .w3do templates.
     bool open(std::string& err);
     bool save(std::string* err = nullptr);
@@ -46,6 +54,18 @@ public:
     uint32_t mapId() const { return mapId_; }
     World& world() { return world_; }
     const World& world() const { return world_; }
+    CompanionAI& ai() { return ai_; }
+    const CompanionAI& ai() const { return ai_; }
+    TacticalPolicy& tactical() { return tactical_; }
+    // Optional W3GR model; loading it also installs it as the process-wide policy. The W3NN and
+    // Utility AI fallbacks remain active when the file is missing or invalid.
+    bool loadTacticalModel(const char* path);
+    bool tacticalLoaded() const { return tacticalLoaded_; }
+    // Optional Brandon-Tiny W3SLM conversational model. Free-form player chat uses it when ready;
+    // commands, facts and combat lines stay deterministic.
+    bool loadSpeechModel(const char* path);
+    bool speechModelLoaded() const { return slmLoaded_; }
+    BrandonSLM& speechModel() { return slm_; }
     const OfflineSaveData& saveData() const { return save_; }
     const std::string& lastError() const { return lastError_; }    void setGroundQuery(bool (*fn)(float, float, float, float*)) { world_.setGroundQuery(fn); }
     void setSink(PacketSink s) { sink_ = std::move(s); }
@@ -58,6 +78,7 @@ public:
     struct Stats {
         uint32_t packetsIn = 0, packetsOut = 0, updates = 0, loots = 0, kills = 0, deaths = 0, steps = 0;
         uint32_t maxOutQueue = 0;
+        float lastChatMs = 0.0f;   // wall time of the last party-chat turn (P7.2)
     } stats;
 
 private:
@@ -75,6 +96,7 @@ private:
     void sendUpdateObject(const Bytes& body);
     void sendSelfFields();
     void sendInventory();
+    void sendVisibleItems(int owner);
     void sendPartyList();
     void sendPartyStats();
     void sendChat(uint8_t type, uint64_t sender, const std::string& text, const std::string& name = std::string());
@@ -93,9 +115,30 @@ private:
     void handleChat(const Bytes& data, uint32_t nowMs);
     void handleDeath(uint16_t op, const Bytes& data, uint32_t nowMs);
     void handleQuery(uint16_t op, const Bytes& data, uint32_t nowMs);
+    // Dynamic group: invite a companion by name, kick it, or disband the whole group.
+    void handleGroup(uint16_t op, const Bytes& data, uint32_t nowMs);
+    int findCompanionByName(const std::string& name) const;
+    // Trade with a companion. Companions always accept, so the window opens immediately.
+    void handleTrade(uint16_t op, const Bytes& data, uint32_t nowMs);
+    void closeTrade(bool notify);
+    void sendTradeStatus(uint32_t status);
+    void sendTradeOffer(bool theirs, uint32_t nowMs);
+    void finishTrade(uint32_t nowMs);
+    // The Horde squad shares the Alliance classes and roles, so equipment/progression stay valid.
+    void applyCompanionSquad();
+    uint64_t playerItemId(uint8_t bag, uint8_t slot) const;
+    void handleItemAction(uint16_t op, const Bytes& data, uint32_t nowMs);
+    // P6-I: quest givers, quest log and the vendor window.
+    void handleNpc(uint16_t op, const Bytes& data, uint32_t nowMs);
+    void handleAreaTrigger(const Bytes& data, uint32_t nowMs);
+    void sendQuestLog();
+    void sendQuestQuery(uint32_t questId);
+    const QuestDef* questDef(uint32_t id) const;
+    Entity* npcFor(uint64_t guid);
 
     // ---- events / state
     void dispatchEvents(uint32_t nowMs);
+    void sendCombatStates();
     void sendMovementToClient(uint32_t nowMs);
     void applyEventFieldUpdates(uint32_t nowMs);
     void errorLine(const std::string& text, uint32_t nowMs);
@@ -103,9 +146,15 @@ private:
 
     const WorldData* data_ = nullptr;
     std::string savePath_;
+    std::string profileKey_ = "vanilla";
     OfflineSaveData save_;
     std::vector<Character> chars_;
     World world_;
+    CompanionAI ai_;
+    TacticalPolicy tactical_;
+    bool tacticalLoaded_ = false;
+    BrandonSLM slm_;
+    bool slmLoaded_ = false;
     std::vector<std::pair<uint16_t, Bytes>> incoming_;
     std::vector<std::pair<uint16_t, Bytes>> outgoing_;
     PacketSink sink_;
@@ -118,6 +167,13 @@ private:
     uint64_t lootGuid_ = 0;
     uint32_t lastPartyStats_ = 0, lastMoveSend_ = 0, lastSave_ = 0;
     uint32_t partyHash_ = 0, lastPartyFull_ = 0;
+    uint8_t lastPartyMask_ = 0;
+    // Trade window with one companion. Item ids are the authoritative instances; the client only
+    // sees their wire slots.
+    bool tradeOpen_ = false, tradeWeAccepted_ = false, tradeTheyAccepted_ = false;
+    int tradeBot_ = -1;
+    uint64_t tradeItems_[7] = {};
+    uint32_t tradeGold_ = 0;
     bool saveWarned_ = false;
     uint32_t lastInventoryItems_ = 0;  // a cheap change detector for the bag sync
     std::string lastError_;

@@ -1,0 +1,2 @@
+# Real SQL dump parsing (Vanilla / Turtle world data)
+sqlglot>=25

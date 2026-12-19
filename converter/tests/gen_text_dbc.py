@@ -43,12 +43,14 @@ def sref(t):
     off = len(strings); strings += t.encode() + b"\0"; return off
 spells = []
 spell_text = {}   # 7.14: English texts to copy into the esES columns of the synthetic DBC
-def spell(i, name, rank, effect=0, trigger=0, attr=0, targets=0, rng=0, implA=0, implB=0, radius=0, rec=0, cat=0, catRec=0, desc='', tip='', base=0, die=0, dur=0, cast=0, dmg=0, attr2=0, eqClass=-1, eqSub=0, eqInv=0, itemType=0, reagent=0):
+def spell(i, name, rank, effect=0, trigger=0, attr=0, targets=0, rng=0, implA=0, implB=0, radius=0, rec=0, cat=0, catRec=0, desc='', tip='', base=0, die=0, dur=0, cast=0, dmg=0, attr2=0, eqClass=-1, eqSub=0, eqInv=0, itemType=0, reagent=0, power=0, cost=0):
     r = [0] * 173
     r[0] = i; r[120] = sref(name); r[129] = sref(rank) if rank else 0
     spell_text[i] = (name, rank, desc, tip)
     r[61] = effect; r[109] = trigger; r[6] = attr
     r[18] = cast                                                   # 6.64: CastingTimeIndex
+    r[31] = power                                                  # WoWVita: PowerType
+    r[32] = cost                                                   # WoWVita: ManaCost
     r[164] = dmg; r[8] = attr2                                     # 6.87: DmgClass, AttributesEx2
     r[58] = eqClass & 0xFFFFFFFF; r[59] = eqSub; r[60] = eqInv; r[103] = itemType; r[42] = reagent; r[50] = 1 if reagent else 0   # 6.90
     r[13] = targets; r[36] = rng; r[82] = implA; r[85] = implB; r[88] = radius   # UI stage 10: Targets, RangeIndex, ImplicitTargetA/B, radius
@@ -76,7 +78,7 @@ spell(6343, "Thunder Clap", "Rank 1", effect=2, implA=22, implB=15)
 spell(100, "Charge", "Rank 1", effect=2, rec=15000)
 spell(439, "Healing Potion", "", effect=10, cat=4, catRec=120000)
 spell(1784, "Stealth", "Rank 1", effect=2, attr=0x02000000, rec=10000)
-spell(133, "Fireball", "Rank 1", effect=2, rng=4, implA=6, cast=4, dmg=1)     # 6.64: 3.5 s cast
+spell(133, "Fireball", "Rank 1", effect=2, rng=4, implA=6, cast=4, dmg=1, cost=30)     # 6.64: 3.5 s cast; WoWVita: 30 mana
 spell(2060, "Instant Thing", "", effect=2, rng=4, implA=6, cast=1)     # SpellCastTimes row 1 = 0 ms: no @cast line
 # 6.87: auto-attack - a melee ability at the enemy (starts it), one that stops it (Gouge), a hunter's shot and Auto Shot
 # (ranged), an NPC's Shoot (ranged, not learnable), Thunder Clap (melee class but around the caster: does not start it)

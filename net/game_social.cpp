@@ -253,7 +253,7 @@ std::vector<std::string> GameSession::commandHelp() {
         "Chat: /s /y /p /g /o /raid /rw /e text, /w Name text, /r text, /1 .. /9 text",
         "Channels: /join Name [password], /leave Name, /chatlist [N], /cinvite N Name, /ckick N Name, /cban N Name, /cmod N Name",
         "Info: /who [text], /roll [max], /emotes, /afk [text], /dnd [text]",
-        "Social: /friend Name, /unfriend Name, /ignore Name, /unignore Name, /invite Name, /uninvite Name, /leaveparty, /promote Name",
+        "Social: /friend Name, /unfriend Name, /ignore Name, /unignore Name, /invite Name, /uninvite Name, /leaveparty, /promote Name, /resetinstances",
         "Guild: /ginvite Name, /gquit, /groster. Other: /target Name, /duel, /sit /stand /sleep",
     };
 }
@@ -446,6 +446,7 @@ bool GameSession::sendTyped(const std::string& lineIn, uint32_t nowMs) {
     if (cmd == "inv" || cmd == "invite") { if (!need(!rest.empty(), "/invite Name")) return false; inviteToGroup(rest, nowMs); return true; }
     if (cmd == "kick" || cmd == "uninvite") { if (!need(!rest.empty(), "/uninvite Name")) return false; uninvite(rest, nowMs); return true; }
     if (cmd == "leaveparty" || cmd == "leavegroup") { leaveGroup(nowMs); return true; }
+    if (cmd == "resetinstances" || cmd == "resetdungeons") { resetInstances(nowMs); return true; }
     if (cmd == "promote") {
         for (const PartyMember& m : party.members)
             if (m.name == rest) { promoteLeader(m.guid, nowMs); return true; }
@@ -514,9 +515,9 @@ void GameSession::textEmote(uint32_t id, uint32_t nowMs) {   // CMSG_TEXT_EMOTE:
     send(CMSG_TEXT_EMOTE, w.b, nowMs);
 }
 
-void GameSession::setStandState(uint8_t state, uint32_t nowMs) {   // CMSG_STANDSTATECHANGE: u8 (0 stand, 1 sit, 3 sleep)
+void GameSession::setStandState(uint8_t state, uint32_t nowMs) {   // CMSG_STANDSTATECHANGE: u32 (0 stand, 1 sit, 3 sleep)
     Writer w;
-    w.u8(state);
+    w.u32(state);   // (vMaNGOS reads a uint32 animState)
     send(CMSG_STANDSTATECHANGE, w.b, nowMs);
 }
 
@@ -524,6 +525,7 @@ void GameSession::setStandState(uint8_t state, uint32_t nowMs) {   // CMSG_STAND
 void GameSession::setTarget(uint64_t guid, uint32_t nowMs) {
     if (guid == target_) return;
     attackAfterCast_ = 0;   // 7.19: a pending charge attack belongs to the old target
+    autoRepeat_ = 0;        // (the server stops shooting at the old target by itself)
     // 6.87: as in the original, auto-attack follows the selection: a new enemy is attacked in turn (CMSG_ATTACKSWING at it),
     // anything else (a friend, nothing) ends it
     const bool follow = attackWanted_;
@@ -1093,6 +1095,10 @@ bool GameSession::handleSocial(uint16_t op, const Bytes& data, uint32_t nowMs) {
             while (hits.size() > kHitsKeep) hits.pop_front();
             return true;
         }
+        case 0x29D: {   // SMSG_STANDSTATE_UPDATE (u8): the server sat us down (food, drink) or stood us up
+            standStateServer_ = r.u8();
+            return true;
+        }
         case SMSG_EMOTE: {   // u32 emote (Emotes.dbc), u64 guid: a one-shot animation (talk, bow, wave ...)
             uint32_t e = r.u32();
             uint64_t g = r.u64();
@@ -1188,8 +1194,11 @@ bool GameSession::handleSocial(uint16_t op, const Bytes& data, uint32_t nowMs) {
             while (xpGains.size() > 4) xpGains.pop_front();
             if (kind == 0) {
                 ++kills;
+                const uint32_t plain = r.u32();   // the XP without the rested bonus (1.12: then the group bonus)
+                const uint32_t rested = !r.bad && plain < xp ? xp - plain : 0;
                 std::string v = objects.nameOf(victim);
-                addLocal((v.empty() ? std::string("Your victim") : v) + " dies, you gain " + std::to_string(xp) + " experience.", nowMs);
+                addLocal((v.empty() ? std::string("Your victim") : v) + " dies, you gain " + std::to_string(xp) + " experience" +
+                             (rested ? " (+" + std::to_string(rested) + " exp Rested bonus)." : "."), nowMs);
             } else {
                 addLocal("You gain " + std::to_string(xp) + " experience.", nowMs);
             }

@@ -217,7 +217,8 @@ static const WmoAsset& loadWmoImpl(PackWriter& pack, const DataDir& data, const 
         uint32_t id = 0;
         auto ti = w.textureOffsetToIndex.find(motxOffset);
         if (ti != w.textureOffsetToIndex.end() && ti->second < w.textures.size()) {
-            id = addTextureFromGame(pack, data, w.textures[ti->second], o.wmoTex, o.texFormat, alpha, o.verbose);
+            (void)alpha;   // (Lite hotfix: kept whatever the first use - one entry per BLP serves every material; model.cpp)
+            id = addTextureFromGame(pack, data, w.textures[ti->second], o.wmoTex, o.texFormat, true, o.verbose);
             if (id) ++st.texturesOk; else ++st.texturesFailed;
         }
         texCache[key2] = id;

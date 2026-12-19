@@ -354,6 +354,16 @@ bool GameSession::handle(uint16_t op, const Bytes& data, uint32_t nowMs) {
             map_ = r.u32();
             float x = r.f32(), y = r.f32(), z = r.f32(), o = r.f32();
             if (r.bad) return true;
+            // vMaNGOS (Player::TeleportTo) puts the transport entry in SMSG_TRANSFER_PENDING only on some paths, but
+            // SendNewWorld always sends the offset ON the transport while we ride one. A transfer pending without the
+            // entry, while we stand on a ship / zeppelin, with a position that is plainly a deck offset: the same
+            // transport carries us (Booty Bay -> Ratchet: the offset was taken for world coordinates - a fall from
+            // the sky at the destination).
+            if (!transferTransportEntry_ && mover.onTransport() && mover.info().transportGuid &&
+                std::fabs(x) < 150.0f && std::fabs(y) < 150.0f && std::fabs(z) < 150.0f) {
+                if (const WorldObject* t = objects.find(mover.info().transportGuid)) transferTransportEntry_ = t->entry();
+                ++stats.transportTransfersInferred;
+            }
             const bool byTransport = transferTransportEntry_ != 0;
             // The server has confirmed a passenger transfer. Keep that already-known ship even if the destination
             // map does not immediately re-announce it; discard the rest of the old world's objects as usual.

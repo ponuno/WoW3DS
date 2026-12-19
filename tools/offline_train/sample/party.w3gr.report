@@ -1,0 +1,7 @@
+sequences 80 train 68 valid 12 steps 10200
+float_val 1.000000
+int8_val 1.000000
+illegal 0
+samples 1800
+golden_mismatches 0
+model_bytes 29808

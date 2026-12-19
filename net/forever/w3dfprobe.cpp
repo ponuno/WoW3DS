@@ -13,6 +13,7 @@
 
 #ifdef _WIN32
 #include <conio.h>
+#include <io.h>
 #include <winsock2.h>
 #else
 #include <termios.h>
@@ -33,11 +34,17 @@ static std::string readPassword() {
     fprintf(stderr, "Password: ");
     fflush(stderr);
 #ifdef _WIN32
-    for (;;) {
-        int c = _getch();
-        if (c == '\r' || c == '\n' || c == EOF) break;
-        if (c == 8) { if (!p.empty()) p.pop_back(); continue; }
-        p += (char)c;
+    if (!_isatty(_fileno(stdin))) {
+        char buf[512];
+        if (fgets(buf, sizeof buf, stdin)) p = buf;
+        while (!p.empty() && (p.back() == '\n' || p.back() == '\r')) p.pop_back();
+    } else {
+        for (;;) {
+            int c = _getch();
+            if (c == '\r' || c == '\n' || c == EOF) break;
+            if (c == 8) { if (!p.empty()) p.pop_back(); continue; }
+            p += (char)c;
+        }
     }
 #else
     termios old{}, now{};
@@ -162,9 +169,17 @@ int main(int argc, char** argv) {
     };
     ok = world.run(join, stay, err);
     if (!ok) { line("  world: " + err); if (!world.closedAfterMs) { bnet.close(); return fail("world server"); } continue; }
-    line("characters (names guessed from the raw bytes until the Classic layout is read):");
-    for (const EnumCharacter& c : world.characters()) line("  " + c.name + "  (" + c.note + ")");
+    line("characters (Classic 1.60 CharacterInfo):");
+    for (const EnumCharacter& c : world.characters()) {
+        char b[256];
+        snprintf(b, sizeof b, "  %s  level %u, race %u, class %u, sex %u, map %d, zone %d, slot %u",
+                 c.name.c_str(), c.level, c.race, c.classId, c.sex, c.mapId, c.zoneId, c.listPosition);
+        line(b);
+    }
     if (world.characters().empty()) line("  none found");
+    if (world.updatePackets())
+        line("world updates: " + std::to_string(world.updatePackets()) + " packets, " + std::to_string(world.objectsSeen()) + " objects, " +
+             std::to_string(world.valuesSeen()) + " values blocks" + (world.lastUpdateError().empty() ? "" : "; last error: " + world.lastUpdateError()));
     if (!createName.empty() && world.createResult() != 0xFFFFFFFF)
         line(std::string("character creation: SMSG_CREATE_CHAR code ") + std::to_string(world.createResult()) + (world.createResult() == 24 ? " (success)" : " (refused)"));
     if (enterWorld) line(world.enteredWorld() ? "world entry: SMSG_LOGIN_VERIFY_WORLD received - the character is in the world"

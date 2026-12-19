@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
     check(a.font(ui::Font::Normal).find(0x416) != nullptr && a.font(ui::Font::Normal).find('W') != nullptr, "Cyrillic via the fallback font");
     // maps
     ui::MapView z = a.zoneAt(0, -9000.0f, 0.0f);
-    check(z.ok() && z.name == "Elwynn" && z.image.w == 384 && z.image.h == 256, "zone map under (-9000, 0): Elwynn 384x256");
+    check(z.ok() && z.name == "Elwynn" && z.image.w == 1000 && z.image.h == 666, "zone map under (-9000, 0): Elwynn 1000x666");
     float u, v;
     check(z.toUv(-9000.0f, 0.0f, &u, &v) && fabsf(u - 1535.0f / 3470.0f) < 0.01f, "world -> map uv");
     ui::MapView c = a.zoneAt(0, 5000.0f, 5000.0f);

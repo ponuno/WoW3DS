@@ -8,11 +8,13 @@
 #include <string>
 
 #include "client.hpp"
+#include "forever/fclient.hpp"
 #include "game.hpp"
 #include "glue_data.hpp"
 #include "glue_ui.hpp"
 #include "offline/offline_data.hpp"
 #include "offline/offline_nn.hpp"
+#include "offline/offline_profile.hpp"
 #include "offline/offline_server.hpp"
 #include "w3d_character.h"
 
@@ -47,9 +49,11 @@ public:
 
     bool justEnteredWorld() { bool v = entered_; entered_ = false; return v; }
     // Server position == render position (see WoWee core/coordinates.hpp).
-    const float* worldPosition() const { return world_.position(); }
-    float orientation() const { return world_.orientation(); }
-    uint32_t mapId() const { return world_.mapId(); }
+    const float* worldPosition() const { return forever_ ? foreverPos_ : world_.position(); }
+    float orientation() const { return forever_ ? foreverOrient_ : world_.orientation(); }
+    // In the world the live session owns the map (it changes with portals, dungeons and ships); the login client only
+    // knows the map of SMSG_LOGIN_VERIFY_WORLD.
+    uint32_t mapId() const { return forever_ ? foreverMap_ : (phase_ == Phase::InWorld ? game_.mapId() : world_.mapId()); }
     const glue::Texts& glueTexts() const { return texts_; }   // glue.txt: GlueStrings, zone names
     const w3n::Timings& authTimings() const { return auth_.timings(); }
     const w3n::Timings& worldTimings() const { return world_.timings(); }
@@ -81,6 +85,8 @@ private:
     void message(const std::string& text);
     void act(GlueAction a);
     void network();
+    void networkForever();
+    void refreshForeverCharacters();
     void fillModel();
     void enterWorld();
     void selectByName(const std::string& name);
@@ -95,8 +101,19 @@ private:
     std::string server_ = "127.0.0.1:3724", account_, password_, charName_, lastRealm_, lastChar_;
     int protocol_ = 3;
     bool turtle_ = false;   // 6.58: log in as the Turtle WoW 1.18.1 client (build 7272; world 5875)
+    bool forever_ = false;  // WoW: Forever 1.60.1 (Classic 1.60 protocol, 32-bit opcodes)
+    uint32_t foreverBuild_ = 70888;
+    w3n::Bytes foreverAuthKey_;
+    std::string foreverCa_;
+    wf::ForeverClient foreverClient_;
+    std::vector<w3n::Realm> foreverRealms_;
+    std::vector<w3n::Character> foreverChars_;
+    std::vector<w3n::Bytes> foreverGuids_;
+    uint32_t foreverMap_ = 0;
+    float foreverPos_[3] = {}, foreverOrient_ = 0;
     bool logOn_ = false;           // login.cfg "log=1": record packets to session.w3dl
     bool offline_ = false;         // the Offline local session is active
+    w3n::offline::ProfileId offlineProfile_ = w3n::offline::ProfileId::Vanilla;
     w3n::offline::OfflineSession offlineSession_;
     w3n::offline::WorldData offlineData_;
     w3n::offline::NeuralPolicy offlinePolicy_;

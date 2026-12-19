@@ -28,6 +28,8 @@ public:
     bool connecting() const { return fd_ >= 0 && !connected_; }
     void close();
     bool isOpen() const { return fd_ >= 0; }
+    // One non-blocking send: >0 bytes, 0 would-block/transient, -1 fatal (socket stays open for diagnostics).
+    int sendSome(const void* data, size_t len);
     // Sends everything (retries on would-block). false = connection lost.
     bool sendAll(const void* data, size_t len);
     // >0 bytes read, 0 nothing available, -1 closed / error.

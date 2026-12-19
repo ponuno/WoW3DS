@@ -20,7 +20,7 @@ namespace offline {
 
 class NeuralPolicy {
 public:
-    static constexpr int kInputs = kFeatureCount;    // 24
+    static constexpr int kInputs = kLegacyFeatureCount;   // W3NN v1 keeps its 24-feature contract
     static constexpr int kHidden = 16;
     static constexpr int kOutputs = kActionCount;    // 8
 

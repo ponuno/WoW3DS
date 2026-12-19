@@ -262,6 +262,11 @@ void GameUi::drawMap(w3n::GameSession& g, const Input& in) {
     // 6.69: our zone / our continent / the whole world / what a tap picked (mapMode_)
     ui::MapView mv;
     bool worldView = false;
+    if (mapSeen_ != in.mapId) {   // a portal / dungeon / zeppelin took us to another map: back to our zone view
+        mapSeen_ = in.mapId;
+        mapMode_ = 0; mapZoom_ = 1; mapPanned_ = false; mapPickMap_ = mapPickArea_ = 0;
+        mapCu_ = mapCv_ = 0.5f;
+    }
     switch (mapMode_) {
         case 1: mv = assets().continent(in.mapId); break;
         case 2: mv = assets().world(); worldView = true; break;
@@ -626,7 +631,7 @@ void GameUi::drawChat(w3n::GameSession& g, const Input& in) {
     // newest lines first, wrapped
     struct Line { uint32_t color; std::string text; uint32_t item = 0; };
     std::vector<Line> lines;
-    const int want = rows + chatScroll_;
+    const int want = rows + chatScroll_ + 3;   // (three lines more than shown: the scroll-up button needs to know there is more above)
     for (size_t i = g.chat.size(); i-- > 0 && (int)lines.size() < want;) {
         const w3n::ChatLine& l = g.chat[i];
         if (!chatInChannel(l.type, chatChannel_)) continue;
@@ -729,9 +734,9 @@ void GameUi::drawItems(w3n::GameSession& g, const Input& in) {
     if (useOnPick_) {
         btn(2, kTop + 2, 72, 18, tr("Bags", "Сумки"), Act::SubView, 0, Style::ToggleOn, Font::Small);
         btn(76, kTop + 2, 84, 18, tr("Equipment", "Экипировка"), Act::SubView, 1, Style::Toggle, Font::Small);
-        list_.textFit(6, kTop + 26, g.itemName(useOnFrom_.entry) + " - " + tr("pick an item", "выберите вещь"), kTouchW - 12, kGold,
-                      true, Font::Small);
-        std::vector<w3n::InvItem> items = g.itemOnItemTargets(useOnFrom_);
+        list_.textFit(6, kTop + 26, (useOnSpell_ ? g.spellNames.name(useOnSpell_) : g.itemName(useOnFrom_.entry)) + " - " + tr("pick an item", "выберите вещь"),
+                      kTouchW - 12, kGold, true, Font::Small);
+        std::vector<w3n::InvItem> items = useOnSpell_ ? g.spellItemTargets(useOnSpell_) : g.itemOnItemTargets(useOnFrom_);
         const int cols = 7, per = cols * 2, cell = 42;
         const int pages = std::max(1, ((int)items.size() + per - 1) / per);
         page_ = std::min(page_, pages - 1);
@@ -800,14 +805,33 @@ void GameUi::drawItems(w3n::GameSession& g, const Input& in) {
     const int by = kTabY - 24;
     const w3n::ItemInfo* info = sel ? g.itemInfoIfKnown(sel->entry) : nullptr;
     int x = 2;
-    if (sel && info && info->usable()) {
-        btn(x, by, 50, 22, tr("Use", "Исп."), Act::Use, 0, Style::Primary, Font::Small); x += 52;
-        btn(x, by, 50, 22, tr("Bind", "Кнопка"), Act::BindItem, 0, Style::Normal, Font::Small); x += 52;
-    } else if (sel && info && info->openable() && !info->lockId) {
-        btn(x, by, 50, 22, tr("Open", "Откр."), Act::OpenItem, 0, Style::Primary, Font::Small); x += 52;
+    const std::vector<w3n::GameSession::BagSpace> spaces = g.bagSpaces();
+    const bool canMove = sel && spaces.size() > 1 && !sel->equipped() && !sel->isBagSlot();   // (only with a bag besides the backpack)
+    if (moveOpen_ && canMove) {   // which bag? the backpack and the bags with their free slots
+        list_.text(x, by + 6, tr("Move to:", "В:"), kGrey, false, Font::Small);
+        x += 44;
+        const int w = std::max(34, std::min(52, (kTouchW - 6 - x - 44) / (int)spaces.size()));
+        for (const w3n::GameSession::BagSpace& s : spaces) {
+            char b[24];
+            snprintf(b, sizeof b, "%s %u", s.bag == w3n::kBagSelf ? tr("Pack", "Рюкз") : (std::string("B") + std::to_string(s.bag - w3n::kSlotBagFirst + 1)).c_str(), (unsigned)s.freeSlots);
+            btn(x, by, w - 2, 22, b, Act::MoveTo, (int)s.bag, s.bag == sel->bag || s.freeSlots == 0 ? Style::Disabled : Style::Normal, Font::Small);
+            x += w;
+        }
+        btn(kTouchW - 42, by, 40, 22, tr("Back", "Назад"), Act::MoveItem, 0, Style::Normal, Font::Small);
+        return;
     }
-    if (sel && info && info->equippable()) { btn(x, by, 54, 22, tr("Equip", "Надеть"), Act::Equip, 0, Style::Normal, Font::Small); x += 56; }
-    if (sel) btn(x, by, 46, 22, tr("Del", "Удал."), Act::Destroy, 0, Style::Danger, Font::Small);
+    if (sel && info && info->usable()) {
+        btn(x, by, 44, 22, tr("Use", "Исп."), Act::Use, 0, Style::Primary, Font::Small); x += 46;
+        btn(x, by, 44, 22, tr("Bind", "Кнопка"), Act::BindItem, 0, Style::Normal, Font::Small); x += 46;
+    } else if (sel && info && info->openable() && !info->lockId) {
+        btn(x, by, 44, 22, tr("Open", "Откр."), Act::OpenItem, 0, Style::Primary, Font::Small); x += 46;
+    }
+    if (sel && info && info->readable() && !info->usable()) {   // WoWVita: books and letters
+        btn(x, by, 44, 22, tr("Read", "Читать"), Act::ReadItem, 0, Style::Primary, Font::Small); x += 46;
+    }
+    if (sel && info && info->equippable()) { btn(x, by, 46, 22, tr("Equip", "Надеть"), Act::Equip, 0, Style::Normal, Font::Small); x += 48; }
+    if (canMove) { btn(x, by, 40, 22, tr("Move", "Пер."), Act::MoveItem, 0, Style::Normal, Font::Small); x += 42; }
+    if (sel) btn(x, by, 36, 22, tr("Del", "Удал."), Act::Destroy, 0, Style::Danger, Font::Small);
     if (pages > 1) pager(by, page_, pages);
     else {
         char b[32];
@@ -1215,13 +1239,23 @@ void GameUi::drawCraft(w3n::GameSession& g, const Input& in) {
     for (const auto& s : lines) have = have || s.id == craftSkill_;
     if (!have) { craftSkill_ = lines[0].id; craftSel_ = 0; page_ = 0; }
     const w3n::GameSession::SkillState* sk = nullptr;
-    const int chipW = (kTouchW - 4) / (int)std::min<size_t>(lines.size(), 5);
-    for (size_t i = 0; i < lines.size() && i < 5; ++i) {
-        const w3n::SkillLine* l = g.skills.find(lines[i].id);
-        const bool on = lines[i].id == craftSkill_;
-        if (on) sk = &lines[i];
-        btn(2 + (int)i * chipW, kTop + 22, chipW - 2, 18, l ? l->name : std::to_string(lines[i].id), Act::CraftSkill, (int)lines[i].id,
-            on ? Style::ToggleOn : Style::Toggle, Font::Small);
+    // more than five professions: the chips scroll, one step with the arrows at the ends
+    const int nLines = (int)lines.size(), shown = std::min(nLines, 5);
+    const bool arrows = nLines > shown;
+    craftChipOff_ = std::max(0, std::min(craftChipOff_, nLines - shown));
+    const int x0 = arrows ? 20 : 2, areaW = arrows ? kTouchW - 40 : kTouchW - 4;
+    const int chipW = areaW / shown;
+    if (arrows) {
+        btn(2, kTop + 22, 16, 18, "<", Act::CraftChips, craftChipOff_ - 1, craftChipOff_ > 0 ? Style::Toggle : Style::Toggle, Font::Small);
+        btn(kTouchW - 18, kTop + 22, 16, 18, ">", Act::CraftChips, craftChipOff_ + 1, Style::Toggle, Font::Small);
+    }
+    for (int i = 0; i < nLines; ++i) {
+        const bool on = lines[(size_t)i].id == craftSkill_;
+        if (on) sk = &lines[(size_t)i];
+        if (i < craftChipOff_ || i >= craftChipOff_ + shown) continue;
+        const w3n::SkillLine* l = g.skills.find(lines[(size_t)i].id);
+        btn(x0 + (i - craftChipOff_) * chipW, kTop + 22, chipW - 2, 18, l ? l->name : std::to_string(lines[(size_t)i].id), Act::CraftSkill,
+            (int)lines[(size_t)i].id, on ? Style::ToggleOn : Style::Toggle, Font::Small);
     }
     if (!sk) return;
     const uint32_t skillValue = sk->value + (uint32_t)std::max<int>(0, sk->tempBonus + sk->permBonus);
@@ -1514,6 +1548,22 @@ void GameUi::drawSocial(w3n::GameSession& g, const Input& in) {
             region(2, y, kTouchW - 4, rowH - 2, Act::SocialPick, (int)i);
         }
         int x = 2;
+        if (g.offline()) {
+            // P6-E: the four companions are the party. The buttons post the same /p commands a
+            // keyboard would; the server answers in the Chat tab.
+            if (socialSel_ >= 0 && socialSel_ < (int)g.party.members.size()) {
+                struct CB { const char* en; const char* ru; int arg, w; };
+                const CB bs[5] = {{"Stats", "Хар.", 0, 50}, {"Gear", "Снаряж.", 1, 60}, {"Bag", "Сумка", 2, 52},
+                                  {"Auto", "Авто", 3, 48}, {"Role", "Роль", 4, 48}};
+                for (const CB& c : bs) {
+                    btn(x, by, c.w, 22, tr(c.en, c.ru), Act::CompanionCmd, c.arg, Style::Normal, Font::Small);
+                    x += c.w + 2;
+                }
+            } else {
+                list_.text(8, by + 4, tr("Select a companion above.", "Выберите спутника выше."), kGrey, false, Font::Small);
+            }
+            return;
+        }
         btn(x, by, 84, 22, tr("Invite", "Пригласить"), Act::GroupInvite, 0, Style::Normal, Font::Small); x += 86;
         if (g.party.inGroup) { btn(x, by, 70, 22, tr("Leave", "Выйти"), Act::GroupLeave, 0, Style::Danger, Font::Small); x += 72; }
         if (socialSel_ >= 0 && socialSel_ < (int)g.party.members.size()) {
@@ -1710,13 +1760,10 @@ void GameUi::drawSettings(const Input& in) {
         label(tr("Auto tabs", "Автовкладки"));
         opt(120, 96, c.autoTabs ? tr("On", "Вкл") : tr("Off", "Выкл"), c.autoTabs, 130);
         y += 20;
-        label(tr("Quest on top", "Квест сверху"));
-        opt(120, 96, tr("On", "Вкл"), c.questTracker, 60);
-        opt(220, 96, tr("Off", "Выкл"), !c.questTracker, 61);
-        y += 20;
-        label(tr("FPS / ping", "FPS / пинг"));   // 5.35e: small, at the bottom of the top screen
-        opt(120, 96, tr("On", "Вкл"), c.showStats, 180);
-        opt(220, 96, tr("Off", "Выкл"), !c.showStats, 181);
+        label(tr("Show", "Показывать"));   // WoWVita: the quest tracker, minimap and FPS share a row (each button toggles)
+        opt(120, 64, tr("Quests", "Квесты"), c.questTracker, 62);
+        opt(186, 64, tr("Minimap", "Миникарта"), c.minimap, 254);
+        opt(252, 64, "FPS", c.showStats, 182);   // 5.35e: small, at the bottom of the top screen
         y += 20;
         label(tr("Log / GPU / Frame", "Лог / GPU / Кадр"));   // stage 6: perf.csv; 6.3: the early GPU kick; 6.4: vsync (each button toggles)
         opt(120, 64, c.perfLog ? tr("Log", "Лог") : tr("no log", "без лога"), c.perfLog, 202);

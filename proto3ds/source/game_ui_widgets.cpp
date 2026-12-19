@@ -4,6 +4,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <ctype.h>
 
 #include <algorithm>
 
@@ -137,7 +138,11 @@ void GameUi::btn(int x, int y, int w, int h, const std::string& label, Act act, 
         std::string t = HudList::fit(label, w - 6, f);
         list_.textCentered(x + w / 2, y + (h - HudList::lineHeight(f)) / 2 + (pressed ? 1 : 0), t, text, true, f);
     }
-    if (st != Style::Disabled) region(x, y, w, h, act, arg);
+    if (st != Style::Disabled) {
+        Button& rb = region(x, y, w, h, act, arg);
+        // WoWVita: a window's Back button - the cancel button presses it instead of closing the window
+        if (label == tr("Back", "Назад") || label == tr("< Back", "< Назад")) rb.back = true;
+    }
 }
 
 void GameUi::iconBox(int x, int y, int size, const ui::Image& icon, const std::string& name, uint32_t border, bool dim) {
@@ -337,6 +342,7 @@ std::string GameUi::panelTitle(w3n::GameSession& g, Panel p) const {
         case Panel::Quest: return npcName(g.questDialog.npc, tr("Quest", "Задание"));
         case Panel::Trainer: return npcName(g.trainer.npc, tr("Trainer", "Учитель"));
         case Panel::Binder: return npcName(g.binderConfirm, tr("Innkeeper", "Хозяин таверны"));
+        case Panel::Book: return g.book.title.empty() ? std::string(tr("Reading", "Чтение")) : g.book.title;
         case Panel::Bank: return tr("Bank", "Банк");
         case Panel::Taxi: return tr("Flight master", "Распорядитель полётов");
         case Panel::Mail: return tr("Mailbox", "Почтовый ящик");
@@ -384,6 +390,7 @@ void GameUi::drawPanel(w3n::GameSession& g, const Input& in) {
         case Panel::SpellInfo: drawSpellInfo(g, in); break;
         case Panel::Buffs: drawBuffs(g, in); break;
         case Panel::Confirm: drawConfirm(); break;
+        case Panel::Book: drawBook(g, in); break;   // WoWVita
         case Panel::Bank: drawBank(g, in); break;
         case Panel::Taxi: drawTaxi(g, in); break;
         case Panel::Mail: drawMail(g, in); break;

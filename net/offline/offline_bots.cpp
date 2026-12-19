@@ -7,6 +7,9 @@
 #include <cstring>
 
 #include "offline_nn.hpp"
+#include "tactical_gru.hpp"
+#include "movement/human_movement.hpp"
+#include "movement/party_formation.hpp"
 
 namespace w3n {
 namespace offline {
@@ -16,9 +19,9 @@ namespace {
 constexpr uint32_t kDecisionMs = 200;      // 5 tactical decisions per second per bot
 constexpr float kPi = 3.14159265f;
 
-const Entity* botAt(const World& w, int i) { return w.bot(i); }
-const Entity* tankOf(const World& w) { return w.bot(0); }
-const Entity* healerOf(const World& w) { return w.bot(1); }
+const Entity* botAt(const World& w, int i) { return w.companionInParty(i) ? w.bot(i) : nullptr; }
+const Entity* tankOf(const World& w) { return w.companionInParty(0) ? w.bot(0) : nullptr; }
+const Entity* healerOf(const World& w) { return w.companionInParty(1) ? w.bot(1) : nullptr; }
 
 float dist2d(float ax, float ay, float bx, float by) {
     const float dx = ax - bx, dy = ay - by;
@@ -107,10 +110,39 @@ bool healerUnderAttack(const World& w) {
 // Pick what this bot should be fighting. Never starts a voluntary fight while the player is out of
 // combat unless the creature has already engaged the party (the "avoid unintended pulls" rule).
 uint64_t chooseTarget(const World& w, const Entity& bot, uint32_t nowMs) {
-    (void)nowMs;
+    if (bot.behavior == 0) return 0;   // passive: never acquires a target (the tick stops attacks)
+    if (bot.focusGuid) {
+        const Entity* f = w.entity(bot.focusGuid);
+        if (f && f->alive() && w.hostileTowards(bot, *f)) return f->guid;
+    }
+    if (bot.holdDps && (bot.botRole == (uint8_t)Role::Dps || bot.botRole == (uint8_t)Role::Caster)) return 0;
     if (bot.victim) {
         const Entity* t = w.entity(bot.victim);
         if (t && t->alive()) return t->guid;
+    }
+    // P7.2 retaliation: anything that hits a companion or the player is a valid target, even when
+    // the party was following/staying and nobody has started a fight yet. Passive and hold-DPS were
+    // handled above, so an explicit command still wins.
+    constexpr uint32_t kRetaliateMs = 6000;
+    auto recentHit = [&](const Entity* p) {
+        return p && p->lastAttacker && p->lastDamageMs && nowMs >= p->lastDamageMs &&
+               nowMs - p->lastDamageMs < kRetaliateMs;
+    };
+    auto attackerOf = [&](const Entity* p) -> uint64_t {
+        if (!recentHit(p)) return 0;
+        const Entity* a = w.entity(p->lastAttacker);
+        if (a && a->alive() && w.hostileTowards(bot, *a)) return a->guid;
+        return 0;
+    };
+    if (uint64_t a = attackerOf(&bot)) return a;
+    if (const Entity* p = w.player()) if (uint64_t a = attackerOf(p)) return a;
+    for (int i = 0; i < kMaxParty; ++i)
+        if (const Entity* ally = botAt(w, i)) if (uint64_t a = attackerOf(ally)) return a;
+    if (bot.behavior == 1) {
+        // Defensive: hold until the player or the tank is already fighting something.
+        const Entity* p = w.player();
+        const Entity* tank = tankOf(w);
+        if ((!p || !p->victim) && (!tank || !tank->victim)) return 0;
     }
     const bool assist = bot.tacticalMode == 1;
     if (!assist) return 0;
@@ -220,7 +252,7 @@ void buildFeatures(const World& w, const Entity& bot, TacticalFeatures& f, uint3
     f.set(9, (float)[&] {
         int n = 0;
         if (w.player() && w.player()->victim) ++n;
-        for (int i = 0; i < kMaxParty; ++i) { const Entity* b = w.bot(i); if (b && b->alive() && b->victim) ++n; }
+        for (int i = 0; i < kMaxParty; ++i) { const Entity* b = botAt(w, i); if (b && b->alive() && b->victim) ++n; }
         return n;
     }() / 4.0f);
     f.set(10, enemyCasting ? 1.0f : 0.0f);
@@ -237,6 +269,123 @@ void buildFeatures(const World& w, const Entity& bot, TacticalFeatures& f, uint3
     f.set(21, (float)classOf(w, bot) / 11.0f);
     f.set(22, std::min(1.0f, (float)bot.incomingDamage / 100.0f));
     f.set(23, (float)bot.lastAction / 7.0f);
+
+    // ---- W3GR-only context (indices 24..63). Kept in the same fixed contract so the trainer and
+    // the runtime cannot drift apart.
+    const Entity* p = w.player();
+    const Entity* mage = botAt(w, 2);
+    const Entity* hunter = botAt(w, 3);
+    auto fracHp = [](const Entity* e) {
+        return e && e->maxHp ? (float)std::max<int32_t>(0, e->hp) / (float)e->maxHp : 0.0f;
+    };
+    auto fracPower = [](const Entity* e) {
+        return e && e->maxPower ? (float)std::max<int32_t>(0, e->power) / (float)e->maxPower : 0.0f;
+    };
+    const float castProgress = (target && target->castSpell && target->castEndMs > target->castStartMs)
+        ? std::min(1.0f, (float)(nowMs - target->castStartMs) /
+                              (float)(target->castEndMs - target->castStartMs))
+        : 0.0f;
+    int hostilesNearHealer = 0;
+    int enemiesOnParty = 0;
+    for (int i = 0; i < kMaxEntities; ++i) {
+        const Entity* e = w.byIndex(i);
+        if (!e || !e->used || e->objType != 3 || !e->alive()) continue;
+        if (healer && dist2d(e->x, e->y, healer->x, healer->y) <= 12.0f) ++hostilesNearHealer;
+        if (e->victim) {
+            const Entity* v = w.entity(e->victim);
+            if (v && (v->self || v->bot)) ++enemiesOnParty;
+        }
+    }
+    int cohesive = 0;
+    auto countNear = [&](const Entity* e) {
+        if (!e || e == &bot || !e->alive()) return;
+        if (dist2d(bot.x, bot.y, e->x, e->y) <= 30.0f) ++cohesive;
+    };
+    countNear(p);
+    for (int i = 0; i < kMaxParty; ++i) countNear(botAt(w, i));
+    float slotX = bot.x, slotY = bot.y;
+    formationSlot(w, bot, &slotX, &slotY);
+    const float slotErr = target ? 0.0f : dist2d(bot.x, bot.y, slotX, slotY);
+    float facing = 0.0f;
+    if (target) {
+        const float dx = target->x - bot.x, dy = target->y - bot.y;
+        const float d = std::sqrt(dx * dx + dy * dy);
+        if (d > 0.01f) facing = std::max(0.0f, (std::cos(bot.o) * dx + std::sin(bot.o) * dy) / d);
+    }
+    const int cls = classOf(w, bot);
+    const bool hasHeal = readySpell(w, bot, SpellKind::Heal, nullptr, nowMs) != nullptr;
+    const bool hasInterrupt = readySpell(w, bot, SpellKind::Interrupt, target, nowMs) != nullptr;
+    const bool hasTaunt = readySpell(w, bot, SpellKind::Taunt, target, nowMs) != nullptr;
+    const bool hasBuff = readySpell(w, bot, SpellKind::Buff, &bot, nowMs) != nullptr;
+
+    f.set(24, fracHp(healer));
+    f.set(25, fracHp(mage));
+    f.set(26, fracHp(hunter));
+    f.set(27, (float)w.alivePartyMembers() / 5.0f);
+    f.set(28, fracPower(healer));
+    f.set(29, castProgress);
+    f.set(30, target ? (float)std::min<uint32_t>(3, target->rank) / 3.0f : 0.0f);
+    f.set(31, target ? std::min(1.0f, (float)target->maxHp / 2000.0f) : 0.0f);
+    f.set(32, (float)hostilesNearHealer / 5.0f);
+    f.set(33, healer ? std::min(1.0f, (float)healer->incomingDamage / 100.0f) : 0.0f);
+    f.set(34, p ? std::min(1.0f, (float)p->incomingDamage / 100.0f) : 0.0f);
+    f.set(35, fracHp(p));
+    f.set(36, (target && healer) ? dist2d(target->x, target->y, healer->x, healer->y) / 40.0f : 0.0f);
+    f.set(37, p ? dist2d(bot.x, bot.y, p->x, p->y) / 40.0f : 0.0f);
+    f.set(38, bot.powerType == 0 ? 1.0f : 0.0f);
+    f.set(39, bot.powerType == 1 ? 1.0f : 0.0f);
+    f.set(40, bot.powerType == 3 ? 1.0f : 0.0f);
+    f.set(41, bot.botRole == (uint8_t)Role::Tank ? 1.0f : 0.0f);
+    f.set(42, bot.botRole == (uint8_t)Role::Healer ? 1.0f : 0.0f);
+    f.set(43, bot.botRole == (uint8_t)Role::Dps ? 1.0f : 0.0f);
+    f.set(44, bot.botRole == (uint8_t)Role::Caster ? 1.0f : 0.0f);
+    f.set(45, cls == 1 ? 1.0f : 0.0f);
+    f.set(46, cls == 5 ? 1.0f : 0.0f);
+    f.set(47, cls == 8 ? 1.0f : 0.0f);
+    f.set(48, cls == 3 ? 1.0f : 0.0f);
+    f.set(49, cls == 4 ? 1.0f : 0.0f);
+    f.set(50, (cls != 1 && cls != 3 && cls != 4 && cls != 5 && cls != 8) ? 1.0f : 0.0f);
+    f.set(51, hasHeal ? 1.0f : 0.0f);
+    f.set(52, hasInterrupt ? 1.0f : 0.0f);
+    f.set(53, hasTaunt ? 1.0f : 0.0f);
+    f.set(54, hasBuff ? 1.0f : 0.0f);
+    f.set(55, bot.victim ? 1.0f : 0.0f);
+    f.set(56, (bot.recoveringUntilMs && nowMs < bot.recoveringUntilMs) ? 1.0f : 0.0f);
+    f.set(57, (float)cohesive / 4.0f);
+    f.set(58, (float)enemiesOnParty / 5.0f);
+    f.set(59, std::min(1.0f, slotErr / 20.0f));
+    f.set(60, facing);
+    f.set(61, (target && healer && topThreat > 0)
+                  ? std::min(1.0f, (float)w.threatOf(*target, healer->guid) / (float)topThreat)
+                  : 0.0f);
+    f.set(62, (target && bot.victim == target->guid) ? 1.0f : 0.0f);
+    f.set(63, (float)bot.level / 60.0f);
+}
+
+bool isRangedCombatant(const World& w, const Entity& bot) {
+    if (bot.botRole == (uint8_t)Role::Caster || bot.botRole == (uint8_t)Role::Healer) return true;
+    const int cls = classOf(w, bot);
+    if (cls == 3 || cls == 8 || cls == 9 || cls == 11) return true;   // hunter, mage, warlock, druid
+    if (cls == 4 || cls == 1) return false;                            // rogue, warrior
+    // Data-driven fallback: a damaging spell with a real ranged reach means a ranged kit.
+    for (uint8_t i = 0; i < bot.spellCount; ++i) {
+        const SpellDef* s = defOf(w, bot.spells[i]);
+        if (s && (s->kind == SpellKind::Damage || s->kind == SpellKind::Dot) && s->maxRange >= 15.0f)
+            return true;
+    }
+    return false;
+}
+
+float preferredCombatRange(const World& w, const Entity& bot) {
+    if (!isRangedCombatant(w, bot)) return 3.6f;
+    float best = 20.0f;
+    for (uint8_t i = 0; i < bot.spellCount; ++i) {
+        const SpellDef* s = defOf(w, bot.spells[i]);
+        if (!s || (s->kind != SpellKind::Damage && s->kind != SpellKind::Dot)) continue;
+        if (s->maxRange >= 15.0f) best = std::max(best, s->maxRange * 0.75f);
+    }
+    if (best > 28.0f) best = 28.0f;
+    return best;
 }
 
 uint32_t legalActionMask(const World& w, const Entity& bot, uint32_t nowMs) {
@@ -310,36 +459,27 @@ TacticalAction utilityChoose(const World& w, const Entity& bot, uint32_t legalMa
 namespace {
 
 void followSlot(World& w, Entity& bot, uint32_t nowMs) {
-    float fx = bot.x, fy = bot.y;
-    formationSlot(w, bot, &fx, &fy);
-    const float d = dist2d(bot.x, bot.y, fx, fy);
-    const float dx = fx - bot.moveX, dy = fy - bot.moveY;
-    const bool slotMoved = dx * dx + dy * dy > 6.25f;   // the player moved / turned enough to matter
-    if (d > 2.6f && (slotMoved || !bot.moving)) w.moveEntity(bot, fx, fy, nowMs, 0.35f);
-    else if (d < 1.4f) bot.moving = false;
+    HumanMovementController::apply(w, bot, MovementState::Follow, bot.victim, nowMs);
 }
 
 void orderMoveToTarget(World& w, Entity& bot, const Entity* target, uint32_t nowMs) {
-    if (!target) return;
-    const float melee = bot.botRole == (uint8_t)Role::Tank || bot.botRole == (uint8_t)Role::Dps ? 4.0f : 0.0f;
-    if (melee > 0) {
-        if (dist2d(bot.x, bot.y, target->x, target->y) > 4.2f)
-            w.moveEntity(bot, target->x, target->y, nowMs, 3.8f);
-        else
-            bot.moving = false;
+    if (!target) {
+        HumanMovementController::apply(w, bot, MovementState::Follow, 0, nowMs);
         return;
     }
-    // Ranged roles keep a comfortable distance.
     const float d = dist2d(bot.x, bot.y, target->x, target->y);
-    if (d > 28.0f) {
-        w.moveEntity(bot, target->x, target->y, nowMs, 24.0f);
-    } else if (d < 10.0f) {
-        const float dx = bot.x - target->x, dy = bot.y - target->y;
-        const float len = std::sqrt(dx * dx + dy * dy);
-        if (len > 0.1f) w.moveEntity(bot, target->x + dx / len * 16.0f, target->y + dy / len * 16.0f, nowMs, 0.2f);
+    const bool ranged = isRangedCombatant(w, bot);
+    const float want = formationCombatDistance(w, bot);
+    MovementState state = MovementState::Approach;
+    if (ranged) {
+        if (d < want * 0.62f) state = MovementState::Kite;
+        else if (d <= want + 4.0f) state = (bot.victim || bot.castSpell) ? MovementState::Strafe
+                                                                       : MovementState::MaintainRange;
+        else state = MovementState::Approach;
     } else {
-        bot.moving = false;
+        state = d > 4.2f ? MovementState::Approach : MovementState::MaintainRange;
     }
+    HumanMovementController::apply(w, bot, state, target->guid, nowMs);
 }
 
 bool castAt(World& w, Entity& bot, const SpellDef* s, const Entity* target, uint32_t nowMs) {
@@ -391,6 +531,10 @@ void executeAction(World& w, Entity& bot, TacticalAction action, uint32_t nowMs)
                 const SpellDef* buff = readySpell(w, bot, SpellKind::Buff, &bot, nowMs);
                 if (buff) castAt(w, bot, buff, &bot, nowMs);
             }
+            // The tank physically places itself between the healer and the attacker.
+            if (bot.botRole == (uint8_t)Role::Tank && healerUnderAttack(w))
+                HumanMovementController::apply(w, bot, MovementState::ProtectAlly,
+                                               target ? target->guid : 0, nowMs, true);
             bot.lastAction = (uint8_t)action;
             break;
         }
@@ -420,12 +564,14 @@ void executeAction(World& w, Entity& bot, TacticalAction action, uint32_t nowMs)
         case TacticalAction::Retreat:
             bot.recoveringUntilMs = nowMs + 5000;
             if (bot.victim) w.stopAttack(bot, nowMs);
-            bot.moving = false;
+            HumanMovementController::apply(w, bot, MovementState::Retreat,
+                                           target ? target->guid : 0, nowMs, true);
             bot.lastAction = (uint8_t)action;
             break;
         case TacticalAction::Hold:
             if (bot.victim && bot.botRole == (uint8_t)Role::Healer) w.stopAttack(bot, nowMs);
-            bot.moving = false;
+            HumanMovementController::apply(w, bot, MovementState::Idle,
+                                           target ? target->guid : 0, nowMs);
             bot.lastAction = (uint8_t)action;
             break;
     }
@@ -435,6 +581,18 @@ void executeAction(World& w, Entity& bot, TacticalAction action, uint32_t nowMs)
 
 void botThink(World& w, Entity& bot, uint32_t nowMs) {
     if (!bot.alive() || !w.data()) return;
+    if (bot.behavior == 0) {   // passive: stop fighting and stay with the group
+        if (bot.victim) w.stopAttack(bot, nowMs);
+        followSlot(w, bot, nowMs);
+        bot.lastAction = (uint8_t)TacticalAction::Hold;
+        return;
+    }
+    if (bot.holdDps && (bot.botRole == (uint8_t)Role::Dps || bot.botRole == (uint8_t)Role::Caster)) {
+        if (bot.victim) w.stopAttack(bot, nowMs);
+        followSlot(w, bot, nowMs);
+        bot.lastAction = (uint8_t)TacticalAction::Hold;
+        return;
+    }
     if (bot.tacticalMode == 0 || bot.tacticalMode == 2) {
         // Follow / stay: defend only when a creature has already engaged this bot.
         if (!bot.victim) {
@@ -452,27 +610,44 @@ void botThink(World& w, Entity& bot, uint32_t nowMs) {
     const Entity* target = w.entity(chooseTarget(w, bot, nowMs));
     if (bot.victim && !target) w.stopAttack(bot, nowMs);
 
-    TacticalFeatures features;
-    buildFeatures(w, bot, features, nowMs);
-    const uint32_t legal = legalActionMask(w, bot, nowMs);
-
-    // ---- emergency rules: deterministic, always ahead of the model (never bypassed)
+    // ---- emergency rules: deterministic, always ahead of every learned policy (never bypassed)
     TacticalAction action = TacticalAction::Hold;
     const float lowAlly = w.lowestPartyHealthFraction();
     const bool isHealer = bot.botRole == (uint8_t)Role::Healer;
-    if (isHealer && lowAlly < 0.30f && (legal & (1u << (uint32_t)TacticalAction::HealSupport)))
+    const uint32_t legal = legalActionMask(w, bot, nowMs);
+    if (isHealer && lowAlly < 0.30f && (legal & (1u << (uint32_t)TacticalAction::HealSupport))) {
         action = TacticalAction::HealSupport;
-    else if (bot.botRole == (uint8_t)Role::Tank && healerUnderAttack(w) &&
-             (legal & (1u << (uint32_t)TacticalAction::Defensive)))
+    } else if (bot.botRole == (uint8_t)Role::Tank && healerUnderAttack(w) &&
+               (legal & (1u << (uint32_t)TacticalAction::Defensive))) {
         action = TacticalAction::Defensive;
-    else if (bot.hp * 100 < (int)bot.maxHp * 20 && (legal & (1u << (uint32_t)TacticalAction::Retreat)))
+    } else if (bot.hp * 100 < (int)bot.maxHp * 20 && (legal & (1u << (uint32_t)TacticalAction::Retreat))) {
         action = TacticalAction::Retreat;
-    else {
-        // ---- optional learned policy
-        NeuralPolicy* nn = neuralPolicy();
+    } else {
+        TacticalFeatures features;
+        buildFeatures(w, bot, features, nowMs);
+
+        // ---- preferred learned policy: the shared GRU with this companion's own hidden state.
+        // A low-confidence or illegal answer falls through instead of being clamped to something
+        // the model did not choose.
         int chosen = -1;
-        if (nn && nn->ready()) chosen = nn->infer(features.v);
-        if (chosen >= 0 && chosen < kActionCount && (legal & (1u << (uint32_t)chosen)))
+        TacticalPolicy* gru = tacticalPolicy();
+        if (gru && gru->ready() && bot.botIndex >= 0) {
+            int16_t scores[kActionCount];
+            int32_t margin = 0;
+            const int a = gru->infer((int)bot.botIndex, features.v, scores, &margin);
+            constexpr int32_t kMinMargin = 64;   // 0.4 % of the Q14 score range
+            if (a >= 0 && a < kActionCount && margin >= kMinMargin && (legal & (1u << (uint32_t)a)))
+                chosen = a;
+        }
+        // ---- W3NN v1 compatibility fallback (24-feature legacy view)
+        if (chosen < 0) {
+            NeuralPolicy* nn = neuralPolicy();
+            if (nn && nn->ready()) {
+                const int a = nn->infer(features.legacy());
+                if (a >= 0 && a < kActionCount && (legal & (1u << (uint32_t)a))) chosen = a;
+            }
+        }
+        if (chosen >= 0 && chosen < kActionCount)
             action = (TacticalAction)chosen;
         else
             action = utilityChoose(w, bot, legal, nowMs);

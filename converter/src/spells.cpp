@@ -207,6 +207,32 @@ bool exportSpellNames(const DataDir& data, const std::string& path, bool verbose
             ++auras;
         }
     }
+    // Creatures' own spells (the Bristleback shaman's Lightning Bolt 9532 ...) are in no SkillLineAbility and are no auras, so the
+    // enemy cast bar and the combat log showed "Spell 9532": every other spell with a name gets it too.
+    size_t others = 0;
+    {
+        std::set<uint32_t> written(wanted.begin(), wanted.end());
+        // ids already written above (taught spells, auras) are found again from `out`: one pass over its first column
+        size_t pos = 0;
+        while (pos < out.size()) {
+            size_t eol = out.find('\n', pos);
+            if (eol == std::string::npos) eol = out.size();
+            if (out[pos] >= '0' && out[pos] <= '9') written.insert((uint32_t)std::strtoul(out.c_str() + pos, nullptr, 10));
+            pos = eol + 1;
+        }
+        for (uint32_t r = 0; r < spell.records; ++r) {
+            const uint32_t id = spell.u32(r, 0);
+            if (!id || written.count(id)) continue;
+            std::string name = spell.loc(r, (uint32_t)nameCol);
+            if (name.empty()) continue;
+            std::string rank = spell.loc(r, (uint32_t)rankCol);
+            for (char& ch : name) if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+            for (char& ch : rank) if (ch == '\t' || ch == '\n' || ch == '\r') ch = ' ';
+            out += std::to_string(id) + '\t' + name + '\t' + rank + '\n';
+            written.insert(id);
+            ++others;
+        }
+    }
     // UI stage 10: spells placed on the ground (Blizzard, Flamestrike, Rain of Fire, Volley, Hurricane, the engineers'
     // bombs ...): "@ground<TAB>id<TAB>max range<TAB>radius" (yards). Ground = the Targets mask asks for a destination
     // (TARGET_FLAG_DEST_LOCATION 0x40) or an effect hits the units around a chosen point (ImplicitTarget 16 / 28 / 31 / 34,
@@ -322,10 +348,13 @@ bool exportSpellNames(const DataDir& data, const std::string& path, bool verbose
             if (!id) continue;
             bool fr = false, foe = false;
             for (uint32_t k = 0; k < 3; ++k) {
-                if (!spell.u32(r, effC + k)) continue;
+                const uint32_t eff = spell.u32(r, effC + k);
+                if (!eff) continue;
+                const bool heals = eff == 10 || eff == 67;   // SPELL_EFFECT_HEAL / HEAL_MAX_HEALTH: never meant for an enemy
                 for (uint32_t t : {spell.u32(r, aC + k), spell.u32(r, bC + k)}) {
                     if (t == 21 || t == 57) fr = true;
-                    if (t == 6 || t == 25) foe = true;
+                    if (heals && t == 25) fr = true;   // Healing Wave and the like aim at "any single unit" (25): a heal on a neutral mob was the result
+                    if (t == 6 || (t == 25 && !heals)) foe = true;
                 }
             }
             if (!fr || foe) continue;
@@ -379,6 +408,19 @@ bool exportSpellNames(const DataDir& data, const std::string& path, bool verbose
         } else {
             std::fprintf(stderr, "spells: SpellCastTimes.dbc not found (no cast prediction)\n");
         }
+    }
+    // WoWVita: costs, "@cost id power amount perLevel": Spell.dbc PowerType (name-89: 0 mana, 1 rage in tenths, 2 focus,
+    // 3 energy), ManaCost (name-88), ManaCostPerlevel (name-87) - the spell window shows "25 Mana"
+    size_t costs = 0;
+    if (nameCol >= 89) {
+        const uint32_t powCol = (uint32_t)nameCol - 89, costCol = (uint32_t)nameCol - 88, perCol = (uint32_t)nameCol - 87;
+        for (uint32_t r = 0; r < spell.records; ++r) {
+            const uint32_t id = spell.u32(r, 0), pw = spell.u32(r, powCol), cost = spell.u32(r, costCol), per = spell.u32(r, perCol);
+            if (!id || !cost || cost > 100000 || pw > 4 || per > 1000) continue;
+            out += "@cost\t" + std::to_string(id) + "\t" + std::to_string(pw) + "\t" + std::to_string(cost) + "\t" + std::to_string(per) + "\n";
+            ++costs;
+        }
+        std::printf("  spell costs: %zu\n", costs);
     }
     // 6.87: auto-attack, "@combat id kind": 1 = a melee ability at an enemy (the original client turns auto-attack on with it),
     // 2 = fired with the ranged weapon (the shooting animation), 4 = SPELL_ATTR_STOP_ATTACK_TARGET (auto-attack ends).
@@ -477,7 +519,7 @@ bool exportSpellNames(const DataDir& data, const std::string& path, bool verbose
     }
     std::fwrite(out.data(), 1, out.size(), f);
     std::fclose(f);
-    std::printf("  spells: %zu names + %zu trainer spells + %zu auras written to %s (Spell.dbc %u records, name column %d%s)\n", n, taught, auras,
+    std::printf("  spells: %zu names + %zu trainer spells + %zu auras + %zu other named spells (creature-only) written to %s (Spell.dbc %u records, name column %d%s)\n", n, taught, auras, others,
                 path.c_str(), spell.records, nameCol, haveSla ? ", filtered by SkillLineAbility" : ", all spells");
     (void)verbose;
     return true;

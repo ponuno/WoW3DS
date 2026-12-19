@@ -13,9 +13,9 @@ for f in "$D"/extern/mbedtls/library/*.c "$D"/extern/miniz/miniz.c "$D"/extern/m
   while [ "$(jobs -r | wc -l)" -ge 16 ]; do sleep 0.1; done
 done
 wait
-for f in fbase fnet fbnet fworld; do $CXX -std=c++17 $CFL -Wall -Wextra -c "$D/$f.cpp" -o "$OUT/obj/$f.o" & done
+for f in fbase fcharacter fnet fbnet fworld fupdate; do $CXX -std=c++17 $CFL -Wall -Wextra -c "$D/$f.cpp" -o "$OUT/obj/$f.o" & done
 wait
-$CXX -std=c++17 $CFL -Wall -Wextra "$D/w3dfprobe.cpp" "$OUT"/obj/fbase.o "$OUT"/obj/fnet.o "$OUT"/obj/fbnet.o "$OUT"/obj/fworld.o "${objs[@]}" $LIBS -o "$OUT/w3dfprobe$EXE"
+$CXX -std=c++17 $CFL -Wall -Wextra "$D/w3dfprobe.cpp" "$OUT"/obj/fbase.o "$OUT"/obj/fcharacter.o "$OUT"/obj/fnet.o "$OUT"/obj/fbnet.o "$OUT"/obj/fworld.o "$OUT"/obj/fupdate.o "${objs[@]}" $LIBS -o "$OUT/w3dfprobe$EXE"
 # CascLib (MIT) with its own zlib
 C=$D/extern/casclib/src
 cobjs=()

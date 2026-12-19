@@ -8,7 +8,7 @@
 //   fonts    the client's Fonts\FRIZQT__.TTF (or --ui-font) at the normal / large sizes, missing glyphs (Cyrillic)
 //            from fallback fonts, an A8 atlas; the small size stays the 3DS built-in font unless --ui-font-small
 //   maps     every WorldMapArea zone / continent: the 12 tiles of Interface\WorldMap\<name>\ with all overlays
-//            ("explored"), cropped to 1002x668 and resampled to mapWidth x 2/3 in a 512x256 ETC1 texture
+//            ("explored"), cropped to 1002x668 and resampled to mapWidth x 2/3 in a power-of-two ETC1 texture
 // Format: common/w3d_ui.h. The skin config format: converter/ui_skin.txt (the built-in default is the same text).
 #include "conv.h"
 
@@ -68,6 +68,17 @@ sprite coin_gold    Interface\MoneyFrame\UI-GoldIcon.blp 0 0 1 1 12 12
 sprite coin_silver  Interface\MoneyFrame\UI-SilverIcon.blp 0 0 1 1 12 12
 sprite coin_copper  Interface\MoneyFrame\UI-CopperIcon.blp 0 0 1 1 12 12
 sprite check        Interface\Buttons\UI-CheckBox-Check.blp 0 0 1 1 16 16
+sprite dur_head      Interface\Durability\UI-Durability-Icons.blp 0 0 0.140625 0.171875 18 22
+sprite dur_shoulders Interface\Durability\UI-Durability-Icons.blp 0.140625 0 0.515625 0.171875 48 22
+sprite dur_chest     Interface\Durability\UI-Durability-Icons.blp 0.515625 0 0.6640625 0.171875 20 22
+sprite dur_wrists    Interface\Durability\UI-Durability-Icons.blp 0.6640625 0 1 0.171875 44 22
+sprite dur_hands     Interface\Durability\UI-Durability-Icons.blp 0 0.171875 0.328125 0.3046875 42 18
+sprite dur_waist     Interface\Durability\UI-Durability-Icons.blp 0.328125 0.171875 0.46875 0.203125 16 5
+sprite dur_legs      Interface\Durability\UI-Durability-Icons.blp 0.46875 0.171875 0.6875 0.3203125 29 20
+sprite dur_feet      Interface\Durability\UI-Durability-Icons.blp 0.6875 0.171875 1 0.4140625 41 32
+sprite dur_weapon    Interface\Durability\UI-Durability-Icons.blp 0 0.3203125 0.140625 0.6640625 20 45
+sprite dur_shield    Interface\Durability\UI-Durability-Icons.blp 0.1875 0.3203125 0.375 0.5546875 25 31
+sprite dur_ranged    Interface\Durability\UI-Durability-Icons.blp 0.1875 0.5546875 0.3984375 0.84375 28 38
 arrow  arrow        Interface\Minimap\MinimapArrow.blp 16
 icon   tab_combat   Interface\Icons\Ability_DualWield.blp|Interface\Icons\INV_Sword_04.blp
 icon   tab_map      Interface\Icons\INV_Misc_Map_01.blp|Interface\Icons\INV_Misc_Map_02.blp
@@ -727,7 +738,7 @@ bool convertUi(const UiOptions& uo, const DataDir& data, bool verbose) {
         DbcTable wma, wmo;
         bool haveOv = wmo.load(data, "WorldMapOverlay.dbc") && wmo.fields >= 13;
         if (wma.load(data, "WorldMapArea.dbc") && wma.fields >= 8) {
-            const int mw = std::clamp(uo.mapWidth - uo.mapWidth % 8, 64, 512), mh = mw * 2 / 3;
+            const int mw = std::clamp(uo.mapWidth - uo.mapWidth % 8, 64, 1024), mh = mw * 2 / 3;   // full resolution for the minimap (up to 1024)
             // 6.69: one more picture after the table's rows: Interface\\WorldMap\\World (both continents) for the "World" view of the
             // map; it has no row (mapId / areaId are all ones, no bounds)
             for (uint32_t r = 0; r <= wma.records; ++r) {

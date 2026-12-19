@@ -1,0 +1,11 @@
+{
+  "profile_id": "vanilla",
+  "display_name": "Vanilla 1.12.1",
+  "client_build": 5875,
+  "world_data": "world.w3do",
+  "save_directory": "saves/",
+  "ai_model": "party.w3nn",
+  "asset_directory": "assets/",
+  "required_world_pack": false,
+  "legacy_migration": "sdmc:/3ds/w3dproto/offline/"
+}
