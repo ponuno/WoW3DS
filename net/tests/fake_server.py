@@ -51,8 +51,13 @@ def realmd(conn, world_port, salt_zero_top):
     body = recv_exact(conn, size)
     assert cmd == 0, "expected LOGON_CHALLENGE"
     gamename = body[0:4]; ver = body[4:7]; build = struct.unpack("<H", body[7:9])[0]
+    # 7.32: what platform the client declared. FourCCs travel reversed; print readable.
+    arch = body[9:13].rstrip(b"\x00")[::-1].decode(errors="replace")
+    cos = body[13:17].rstrip(b"\x00")[::-1].decode(errors="replace")
+    locale = body[17:21].rstrip(b"\x00")[::-1].decode(errors="replace")
     acc_len = body[29]; account = body[30:30 + acc_len].decode()
-    print(f"[realmd] challenge: protocol {proto} game {gamename!r} version {tuple(ver)} build {build} account {account}")
+    print(f"[realmd] challenge: protocol {proto} game {gamename!r} arch {arch} os {cos} locale {locale} "
+          f"version {tuple(ver)} build {build} account {account}")
     if TURTLE:   # 6.58: Turtle-type realmd (tortoise-wow): realms only for 1.18.1 build 7272
         assert tuple(ver) == (1, 18, 1) and build == 7272, (tuple(ver), build)
     else:

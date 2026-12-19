@@ -584,6 +584,10 @@ void LoginFlow::network() {
     // > Language). A Turtle client keeps its own enUS unless glue.txt names a language.
     const std::string& gameLocale = texts_.gameLocale();
     ver.locale = !gameLocale.empty() ? gameLocale : (turtle_ ? std::string("enUS") : std::string(ui::languageCode(ui::g_lang)));
+    // 7.32: declare an Intel Mac: vMaNGOS with Warden.OSXEnabled = 0 (SoloCraft) then
+    // opens no Warden session. Its checks would attest the 32-bit 1.12 client's memory
+    // and files, which this console does not have.
+    ver.clientOs = "OSX";
     if (pending_ == Pending::Auth) {   // the "Connecting..." dialog was drawn last frame
         pending_ = Pending::None;
         bool ok = auth_.start(server_, account_, password_, ver);

@@ -23,6 +23,11 @@ struct ClientVersion {
                                   // and keep 5875 for the world (turtle-agent, tortoise-wow realmd)
     static ClientVersion turtle() { ClientVersion v; v.minor = 18; v.build = 7272; v.worldBuild = 5875; return v; }
     std::string locale = "enUS";
+    // 7.32: the platform realmd is told; vMaNGOS picks Warden from it. "Win" gets
+    // WardenWin, "OSX" WardenMac, or none with Warden.OSXEnabled = 0. A 3DS cannot
+    // answer WardenWin, so the console declares a Mac (proto3ds/source/login.cpp).
+    std::string clientArch = "x86";
+    std::string clientOs = "Win";
 };
 
 struct Realm {

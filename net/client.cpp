@@ -70,8 +70,8 @@ bool AuthClient::sendChallenge() {
     w.fourcc("WoW");
     w.u8(ver_.major); w.u8(ver_.minor); w.u8(ver_.patch);
     w.u16(ver_.build);
-    w.fourcc("x86");
-    w.fourcc("Win");
+    w.fourcc(ver_.clientArch);   // 7.32: "x86", with "Win" or "OSX" below
+    w.fourcc(ver_.clientOs);
     w.fourcc(ver_.locale);
     w.u32(0);            // timezone bias
     w.u32(0);            // client IP (servers don't rely on it)
